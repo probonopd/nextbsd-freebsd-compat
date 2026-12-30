@@ -1,0 +1,102 @@
+name: Loader for testing (isoboot)
+# Builds this branch's loader and publishes only its files, as the prerelease
+# `isoboot-test`, so an image build can lay them over the packaged ones
+# (patches/README.md, "Trying it in a Gershwin image").  Not for main: there
+# build.yml publishes the whole base as `continuous`.
+on:
+  push:
+    branches: ['claude/loving-euler-rtoisc']
+    paths: ['patches/**.patch', 'patches/series', 'src-overlay/**', '.github/workflows/loader-test.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  # Both as in build.yml.
+  NEXTBSD_VERSION: 27.1.0
+  WORLD_FLAGS: >-
+    WITHOUT_TOOLCHAIN=yes WITHOUT_TESTS=yes WITHOUT_LIB32=yes
+    WITHOUT_DEBUG_FILES=yes MK_KERBEROS=yes MK_KERBEROS_SUPPORT=yes
+    MK_MITKRB5=yes MK_GSSAPI=yes WITHOUT_SOURCELESS_UCODE=yes
+
+jobs:
+  loader:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: amd64
+            target_arch: amd64
+          - target: arm64
+            target_arch: aarch64
+    container:
+      image: ghcr.io/nextbsd/nextbsd-toolchain:${{ matrix.target }}-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply NextBSD source patches
+        run: |
+          set -eu
+          cd /usr/src
+          cp -R "$GITHUB_WORKSPACE/src-overlay/." /usr/src/
+          for p in $(cat "$GITHUB_WORKSPACE/patches/series"); do
+            git apply "$GITHUB_WORKSPACE/patches/$p" \
+              || { echo "::error::patch $p does not apply to /usr/src"; exit 1; }
+          done
+          ver=$(echo "$NEXTBSD_VERSION" | awk -F. '{ printf "%d%02d%02d0", $1, $2, $3 }')
+          sed -i -E "s/^(#define[[:space:]]+__FreeBSD_version[[:space:]]+)[0-9]{7}/\1$ver/" sys/sys/param.h
+          grep -n "__FreeBSD_version[[:space:]]*$ver" sys/sys/param.h
+
+      - name: buildworld, installworld
+        run: |
+          set -eu
+          cd /usr/src
+          set -- --cross-bindir="${CROSS_BINDIR}" \
+                 TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} \
+                 ${WORLD_FLAGS}
+          ./tools/build/make.py "$@" -j"$(nproc)" buildworld
+          mkdir -p /stage
+          for t in distrib-dirs installworld; do
+            ./tools/build/make.py "$@" $t \
+              DESTDIR=/stage NO_ROOT=1 DB_FROM_SRC=1 METALOG=/stage/METALOG
+          done
+
+      - name: Pack the loader
+        run: |
+          set -eu
+          cd /stage
+          grep -q isoboot boot/loader.efi
+          tar --owner=0 --group=0 -czf /tmp/nextbsd-loader-${{ matrix.target }}.tar.gz \
+            boot/loader*.efi boot/lua boot/images boot/fonts boot/defaults/loader.conf
+          tar -tvzf /tmp/nextbsd-loader-${{ matrix.target }}.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nextbsd-loader-${{ matrix.target }}
+          path: /tmp/nextbsd-loader-${{ matrix.target }}.tar.gz
+
+  publish:
+    needs: loader
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: isoboot-test
+          name: Loader for testing (isoboot)
+          body: |
+            The boot loader with `isoboot`, for testing only.
+            Build log: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            Commit: ${{ github.sha }}
+          prerelease: true
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
+          files: out/*.tar.gz

@@ -449,3 +449,17 @@ it is a `loader.efi` command.
 
 The Linux program, the module and the OpenBSD code are built with the
 loader, for amd64 and arm64 (OpenBSD: amd64), and are part of `loader.efi`.
+
+### Trying it in a Gershwin image
+
+`.github/workflows/loader-test.yml` publishes this branch's loader as the
+prerelease `isoboot-test`. In gershwin-desktop's `targets/nextbsd/build.sh`,
+directly after the check of `NextBSD-bootloader-gershwin`, add:
+
+```sh
+# TEMPORARY: the loader with isoboot, over the packaged one.
+fetch -o "$WORK/loader.tgz" "https://github.com/probonopd/nextbsd-freebsd-compat/releases/download/isoboot-test/nextbsd-loader-${ARCH}.tar.gz"
+tar -C "$ROOTFS" -xzf "$WORK/loader.tgz"
+```
+
+Start the image, hold Option (Alt) and pick an image from any disk.
