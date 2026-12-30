@@ -1,0 +1,5078 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 21:00:00 +0000
+Subject: [PATCH] NextBSD: loader: isoboot starts disc images from their files
+
+A computer with NextBSD can start an installer or live image from its
+.iso file, without a USB stick or a disc for each.  The file stays on its
+FAT, exFAT or UFS partition; it is not unpacked, written to or loaded into
+memory.
+
+loader.efi gives the firmware a block device that reads the file's sectors
+and starts the image's own boot program from it.  Because that device ends
+with the firmware's boot services, what the image's boot loader reads is
+changed on the way so that its kernel finds the disc in the file: an /init
+added to a Linux initial RAM disk, a GEOM module for FreeBSD and NextBSD,
+commands in NetBSD's memory disk, and code in OpenBSD's kernel.
+
+New: the isoboot command, stand/lua/iso.lua, which finds the images for it
+and for the Startup Manager, and exFAT (read-only) in libsa.
+
+Written for this from the specifications and the systems' own sources; no
+code is from Ventoy, which is GPL.
+
+Carried out-of-tree for NextBSD.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
+---
+ stand/efi/loader/Makefile          |  88 +++++
+ stand/efi/loader/conf.c            |   1 +
+ stand/efi/loader/isoboot.c         | 420 +++++++++++++++++++++
+ stand/efi/loader/isoboot.h         |  64 ++++
+ stand/efi/loader/isoboot_bsd.c     | 471 +++++++++++++++++++++++
+ stand/efi/loader/isoboot_disc.c    | 739 +++++++++++++++++++++++++++++++++++++
+ stand/efi/loader/isoboot_disc.h    | 122 ++++++
+ stand/efi/loader/isoboot_freebsd.c | 284 ++++++++++++++
+ stand/efi/loader/isoboot_initrd.c  | 733 ++++++++++++++++++++++++++++++++++++
+ stand/efi/loader/isoboot_linux.c   | 715 +++++++++++++++++++++++++++++++++++
+ stand/efi/loader/isoboot_openbsd.c | 227 ++++++++++++
+ stand/efi/loader/isoboot_openbsd.h |  59 +++
+ stand/efi/loader/isoboot_xz.h      |  68 ++++
+ stand/libsa/Makefile               |   2 +-
+ stand/libsa/dosfs.c                |  36 ++
+ stand/libsa/exfat.c                | 499 +++++++++++++++++++++++++
+ stand/libsa/stand.h                |   9 +
+ stand/libsa/ufs.c                  |  36 ++
+ stand/lua/Makefile                 |   1 +
+ stand/lua/cli.lua                  |  45 ++-
+ stand/lua/iso.lua                  | 137 +++++++
+ stand/lua/startup.lua              |  30 ++
+ 22 files changed, 4780 insertions(+), 6 deletions(-)
+
+diff --git a/stand/efi/loader/Makefile b/stand/efi/loader/Makefile
+index 567c6a6..e52a5e8 100644
+--- a/stand/efi/loader/Makefile
++++ b/stand/efi/loader/Makefile
+@@ -24,6 +24,13 @@ SRCS=	autoload.c \
+ 	copy.c \
+ 	efi_main.c \
+ 	framebuffer.c \
++	isoboot.c \
++	isoboot_bsd.c \
++	isoboot_disc.c \
++	isoboot_initrd.c \
++	xz_crc32.c \
++	xz_dec_lzma2.c \
++	xz_dec_stream.c \
+ 	main.c \
+ 	self_reloc.c \
+ 	vers.c \
+@@ -51,6 +58,87 @@ CFLAGS.gfx_fb.c += -I${SRCTOP}/sys/cddl/contrib/opensolaris/common/lz4
+ CFLAGS.gfx_fb.c += -I${SRCTOP}/contrib/pnglite
+ CFLAGS.gfx_fb.c += ${ZLIB_CFLAGS}
+ 
++# NextBSD: isoboot unpacks Linux initial RAM disks.  XZ Embedded is built
++# with isoboot_xz.h in the place of its xz_config.h.
++.PATH: ${SYSDIR}/contrib/xz-embedded/linux/lib/xz
++ISOBOOT_XZ=	-I${SYSDIR}/contrib/xz-embedded/linux/include
++.for f in xz_crc32.c xz_dec_lzma2.c xz_dec_stream.c
++CFLAGS.${f} +=	-D__FREEBSD_XZ_CONFIG_H__ -include isoboot_xz.h ${ISOBOOT_XZ} \
++		-I${SYSDIR} -I${SYSDIR}/contrib/xz-embedded/linux/lib/xz
++.endfor
++CFLAGS.isoboot_initrd.c += ${ZLIB_CFLAGS} ${ZSTD_CFLAGS} ${ISOBOOT_XZ}
++
++# What isoboot adds to an image is built here, too, for its system and not
++# for the loader: a Linux program, a module for this version's FreeBSD
++# kernels, and code for OpenBSD's.
++.if ${__arch} == "amd64" || ${__arch} == "aarch64" || ${__arch} == "arm64"
++ISOBOOT_ARCH=	${__arch:S/amd64/x86_64/:S/arm64/aarch64/}
++ISOBOOT_CC=	${CC:N--sysroot*:N-B*} -nostdinc -ffreestanding -fno-builtin \
++		-fno-stack-protector -fno-asynchronous-unwind-tables -Wall \
++		-Wextra -Wno-unused-parameter -Werror -I${.CURDIR}/../loader
++ISOBOOT_KFLAGS=	-O2 -fno-common -fno-strict-aliasing -fwrapv -D_KERNEL \
++		-DKLD_MODULE -include isoboot_opt.h -Iisoboot_inc \
++		-I${SYSDIR} -I${SYSDIR}/contrib/ck/include \
++		-Wno-sign-compare -fno-omit-frame-pointer
++.if ${ISOBOOT_ARCH} == "x86_64"
++ISOBOOT_KFLAGS+=-mcmodel=kernel -mno-red-zone -mno-mmx -mno-sse -msoft-float
++ISOBOOT_KLINK=	-r
++.else
++ISOBOOT_KFLAGS+=-mgeneral-regs-only -ffixed-x18 -fPIC
++ISOBOOT_KLINK=	-Bshareable -znotext -znorelro
++.endif
++ISOBOOT_LD=	${LD}
++
++isoboot_linux.elf: isoboot_linux.c isoboot.h
++	${ISOBOOT_CC} --target=${ISOBOOT_ARCH}-linux-gnu -Os -fno-pic \
++	    -mgeneral-regs-only -c -o ${.TARGET:R}.o ${.ALLSRC:M*_linux.c}
++	${ISOBOOT_LD} -static -e _start -s -z noexecstack -z norelro \
++	    --build-id=none -o ${.TARGET} ${.TARGET:R}.o
++
++isoboot_module.ko: isoboot_freebsd.c isoboot.h
++	:> isoboot_opt.h
++	mkdir -p isoboot_inc
++	ln -sfn ${SYSDIR}/${ISOBOOT_ARCH:S/x86_64/amd64/:S/aarch64/arm64/}/include isoboot_inc/machine
++	ln -sfn ${SYSDIR}/x86/include isoboot_inc/x86
++	${ISOBOOT_CC} ${ISOBOOT_KFLAGS} -c -o ${.TARGET:R}.o \
++	    ${.ALLSRC:M*_freebsd.c}
++	${ISOBOOT_LD} ${ISOBOOT_KLINK} --build-id=none -o ${.TARGET} \
++	    ${.TARGET:R}.o
++	${OBJCOPY} --strip-debug ${.TARGET}
++
++isoboot_obsdcode.bin: isoboot_openbsd.c isoboot_openbsd.h isoboot.h
++	${ISOBOOT_CC} -Os -fPIC -fvisibility=hidden -mno-red-zone -mno-sse \
++	    -mno-mmx -fno-jump-tables -fcf-protection=none -c \
++	    -o ${.TARGET:R}.o ${.ALLSRC:M*_openbsd.c}
++	${ISOBOOT_LD} -e 0 -Ttext=0 --build-id=none -o ${.TARGET:R}.elf \
++	    ${.TARGET:R}.o
++	${OBJCOPY} -O binary -j .text ${.TARGET:R}.elf ${.TARGET}
++
++isoboot_helper.h: isoboot_linux.elf
++	file2c -sx 'static const unsigned char isoboot_helper[] = {' \
++	    '}; static const size_t isoboot_helper_len = sizeof(isoboot_helper);' \
++	    < ${.ALLSRC} > ${.TARGET}
++isoboot_module.h: isoboot_module.ko
++	file2c -sx 'static const unsigned char isoboot_module[] = {' \
++	    '}; static const size_t isoboot_module_len = sizeof(isoboot_module);' \
++	    < ${.ALLSRC} > ${.TARGET}
++isoboot_obsdcode.h: isoboot_obsdcode.bin
++	file2c -sx 'static const unsigned char isoboot_obsdcode[] = {' \
++	    '}; static const size_t isoboot_obsdcode_len = sizeof(isoboot_obsdcode);' \
++	    < ${.ALLSRC} > ${.TARGET}
++
++isoboot_initrd.o: isoboot_helper.h
++isoboot_bsd.o: isoboot_module.h
++.if ${ISOBOOT_ARCH} == "x86_64"
++isoboot_bsd.o: isoboot_obsdcode.h
++.endif
++CLEANFILES+=	isoboot_helper.h isoboot_module.h isoboot_obsdcode.h \
++		isoboot_linux.elf isoboot_linux.o isoboot_module.ko \
++		isoboot_module.o isoboot_opt.h isoboot_obsdcode.bin \
++		isoboot_obsdcode.elf isoboot_obsdcode.o
++CLEANDIRS+=	isoboot_inc
++.endif
++
+ # We implement a slightly non-standard %S in that it always takes a
+ # CHAR16 that's common in UEFI-land instead of a wchar_t. This only
+ # seems to matter on arm64 where wchar_t defaults to an int instead
+diff --git a/stand/efi/loader/conf.c b/stand/efi/loader/conf.c
+index 0a04768..4002dbb 100644
+--- a/stand/efi/loader/conf.c
++++ b/stand/efi/loader/conf.c
+@@ -59,6 +59,7 @@ struct fs_ops *file_system[] = {
+ 	&zfs_fsops,
+ #endif
+ 	&dosfs_fsops,
++	&exfat_fsops,
+ 	&ufs_fsops,
+ 	&cd9660_fsops,
+ 	&efihttp_fsops,
+diff --git a/stand/efi/loader/isoboot.c b/stand/efi/loader/isoboot.c
+new file mode 100644
+index 0000000..da5cd00
+--- /dev/null
++++ b/stand/efi/loader/isoboot.c
+@@ -0,0 +1,420 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++/*
++ * NextBSD: isoboot, start an installer or live image from its .iso file.
++ *
++ * The firmware is given a disc that is the file: a block device that reads
++ * the file's sectors from where they are on the disk (isoboot_disc.c).  It
++ * finds the El Torito or EFI system partition in that, and the image's own
++ * \EFI\BOOT\BOOT<arch>.EFI is started from there, checked by Secure Boot
++ * as it would be from a real disc.
++ *
++ * The system in the image can't use the firmware's device once its boot
++ * loader has called ExitBootServices().  Its kernel sees the disk, but would
++ * not look for a disc inside a file, so what the image's boot loader reads
++ * is changed for each system to make its kernel do so (isoboot_initrd.c for
++ * Linux, isoboot_bsd.c).
++ *
++ * So the file has to be in a place a kernel can be told of: on a partition
++ * with a FAT, exFAT or UFS file system, not on ZFS nor on a server.
++ *
++ * Written from the UEFI specification (2.10: 10.3 device paths, 13.9 block
++ * I/O, 13.3.2 El Torito).
++ */
++
++#include <sys/param.h>
++#include <sys/stat.h>
++
++#include <stand.h>
++#include <bootstrap.h>
++
++#include <efi.h>
++#include <efilib.h>
++#include <efiprot.h>
++
++#include "loader_efi.h"
++#include "isoboot_disc.h"
++
++#if defined(__amd64__)
++#define	ISOBOOT_LOADER	L"\\EFI\\BOOT\\BOOTX64.EFI"
++#elif defined(__i386__)
++#define	ISOBOOT_LOADER	L"\\EFI\\BOOT\\BOOTIA32.EFI"
++#elif defined(__aarch64__)
++#define	ISOBOOT_LOADER	L"\\EFI\\BOOT\\BOOTAA64.EFI"
++#elif defined(__arm__)
++#define	ISOBOOT_LOADER	L"\\EFI\\BOOT\\BOOTARM.EFI"
++#elif defined(__riscv)
++#define	ISOBOOT_LOADER	L"\\EFI\\BOOT\\BOOTRISCV64.EFI"
++#endif
++
++#define	CD_MAGIC_OFF	(16 * CD_BLOCK + 1)
++
++#ifndef EFI_SECURITY_VIOLATION
++#define	EFI_SECURITY_VIOLATION	EFIERR(26)	/* UEFI appendix D */
++#endif
++
++/* The disc's device path: UEFI 10.3.2.4, a device only its maker knows. */
++#define	NBISO_DEVICE_GUID \
++    { 0xC56B39D1, 0x8C86, 0x4B5E, \
++      { 0x9A, 0x2F, 0x4E, 0x42, 0x49, 0x53, 0x4F, 0x31 } }
++struct vendor_path {
++	EFI_DEVICE_PATH		hdr;
++	EFI_GUID		guid;
++	EFI_DEVICE_PATH		end;
++} __packed;
++
++struct isodisk {
++	EFI_BLOCK_IO		blkio;		/* first: the firmware's This */
++	EFI_BLOCK_IO_MEDIA	media;
++	struct vendor_path	path;
++	EFI_HANDLE		handle;
++	struct isodisc		disc;
++	bool			path_installed;
++	bool			blkio_installed;
++};
++
++static EFI_GUID devpath_guid = DEVICE_PATH_PROTOCOL;
++static EFI_GUID block_io_guid = BLOCK_IO_PROTOCOL;
++static EFI_GUID file_system_guid = SIMPLE_FILE_SYSTEM_PROTOCOL;
++static EFI_GUID loaded_image_guid = LOADED_IMAGE_PROTOCOL;
++static EFI_GUID nbiso_device_guid = NBISO_DEVICE_GUID;
++
++static EFI_STATUS EFIAPI
++isodisk_reset(EFI_BLOCK_IO *this __unused, BOOLEAN extended __unused)
++{
++	return (EFI_SUCCESS);
++}
++
++static EFI_STATUS EFIAPI
++isodisk_read(EFI_BLOCK_IO *this, UINT32 media, EFI_LBA lba, UINTN size,
++    VOID *buf)
++{
++	struct isodisk *d = (struct isodisk *)this;
++	uint64_t blocks;
++
++	if (media != d->media.MediaId)
++		return (EFI_MEDIA_CHANGED);
++	if (size == 0)
++		return (EFI_SUCCESS);
++	if (buf == NULL)
++		return (EFI_INVALID_PARAMETER);
++	if (size % d->media.BlockSize != 0)
++		return (EFI_BAD_BUFFER_SIZE);
++	blocks = d->media.LastBlock + 1;
++	if (lba >= blocks || size / d->media.BlockSize > blocks - lba)
++		return (EFI_INVALID_PARAMETER);
++	if (isodisc_read(&d->disc, lba * d->media.BlockSize, buf, size) != 0)
++		return (EFI_DEVICE_ERROR);
++	return (EFI_SUCCESS);
++}
++
++static EFI_STATUS EFIAPI
++isodisk_write(EFI_BLOCK_IO *this __unused, UINT32 media __unused,
++    EFI_LBA lba __unused, UINTN size __unused, VOID *buf __unused)
++{
++	return (EFI_WRITE_PROTECTED);
++}
++
++static EFI_STATUS EFIAPI
++isodisk_flush(EFI_BLOCK_IO *this __unused)
++{
++	return (EFI_SUCCESS);
++}
++
++/*
++ * Find the image on its disk, and get ready what is needed for the system
++ * in it.
++ */
++static int
++isoboot_open(struct isodisk *d, const char *name)
++{
++	struct stat st;
++	char magic[5];
++	uint64_t size;
++	enum isoboot_os os = ISOBOOT_OTHER;
++	int count = 0, fd, rc;
++
++	if ((fd = open(name, O_RDONLY)) < 0) {
++		snprintf(command_errbuf, sizeof(command_errbuf),
++		    "can't open %s: %s", name, strerror(errno));
++		return (CMD_ERROR);
++	}
++	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
++		snprintf(command_errbuf, sizeof(command_errbuf),
++		    "%s isn't a disc image file", name);
++		close(fd);
++		return (CMD_ERROR);
++	}
++	size = st.st_size;
++	d->disc.cd = lseek(fd, CD_MAGIC_OFF, SEEK_SET) == CD_MAGIC_OFF &&
++	    read(fd, magic, sizeof(magic)) == sizeof(magic) &&
++	    memcmp(magic, "CD001", sizeof(magic)) == 0;
++	d->media.BlockSize = d->disc.cd ? CD_BLOCK : 512;
++	rc = isodisc_map(&d->disc, fd, size);
++	close(fd);
++	if (rc != 0) {
++		snprintf(command_errbuf, sizeof(command_errbuf),
++		    rc == EOPNOTSUPP ? "%s can't be started from where it is: "
++		    "copy it to a FAT, exFAT or UFS partition" :
++		    "can't find %s on its disk: %s", name, strerror(rc));
++		return (CMD_ERROR);
++	}
++	if (!d->disc.cd)
++		return (CMD_OK);
++
++	os = isoboot_bsd(&d->disc);
++	if (os == ISOBOOT_OTHER)
++		count = isoboot_linux(&d->disc);
++	if (os == ISOBOOT_ALONE && d->disc.map->nextents > 1)
++		printf("%s is in %ju pieces, and may have to be in one: copy "
++		    "it to a disk with more room.\n", name,
++		    (uintmax_t)d->disc.map->nextents);
++	if (os == ISOBOOT_ALONE || (os == ISOBOOT_OTHER && count == 0)) {
++		printf("isoboot can't prepare the system on %s, which may not "
++		    "find its disc.\n", name);
++		delay(3 * 1000 * 1000);		/* to read it */
++	}
++	return (CMD_OK);
++}
++
++/* Give the image to the firmware, and let it find the file systems in it. */
++static EFI_STATUS
++isoboot_publish(struct isodisk *d)
++{
++	EFI_STATUS status;
++
++	d->media.MediaId = 1;
++	d->media.RemovableMedia = d->disc.cd;
++	d->media.MediaPresent = TRUE;
++	d->media.ReadOnly = TRUE;
++	d->media.LastBlock = d->disc.size / d->media.BlockSize - 1;
++	d->blkio.Revision = EFI_BLOCK_IO_INTERFACE_REVISION;
++	d->blkio.Media = &d->media;
++	d->blkio.Reset = isodisk_reset;
++	d->blkio.ReadBlocks = isodisk_read;
++	d->blkio.WriteBlocks = isodisk_write;
++	d->blkio.FlushBlocks = isodisk_flush;
++
++	d->path.hdr.Type = HARDWARE_DEVICE_PATH;
++	d->path.hdr.SubType = HW_VENDOR_DP;
++	SetDevicePathNodeLength(&d->path.hdr,
++	    sizeof(d->path) - sizeof(d->path.end));
++	d->path.guid = nbiso_device_guid;
++	SetDevicePathEndNode(&d->path.end);
++
++	status = BS->InstallProtocolInterface(&d->handle, &devpath_guid,
++	    EFI_NATIVE_INTERFACE, &d->path);
++	if (EFI_ERROR(status))
++		return (status);
++	d->path_installed = true;
++	status = BS->InstallProtocolInterface(&d->handle, &block_io_guid,
++	    EFI_NATIVE_INTERFACE, &d->blkio);
++	if (EFI_ERROR(status))
++		return (status);
++	d->blkio_installed = true;
++	/* An error here shows as no boot program found. */
++	(void)BS->ConnectController(d->handle, NULL, NULL, TRUE);
++	return (EFI_SUCCESS);
++}
++
++/* Load the image's own boot program from the first file system with one. */
++static EFI_STATUS
++isoboot_load(struct isodisk *d, EFI_HANDLE *image)
++{
++	EFI_DEVICE_PATH *dir, *file, *node;
++	EFI_HANDLE *handles;
++	EFI_STATUS status, result;
++	UINTN i, size;
++	size_t dirlen, nodelen;
++
++	size = 0;
++	handles = NULL;
++	status = BS->LocateHandle(ByProtocol, &file_system_guid, NULL, &size,
++	    NULL);
++	if (status != EFI_BUFFER_TOO_SMALL)
++		return (EFI_NOT_FOUND);
++	if ((handles = malloc(size)) == NULL)
++		return (EFI_OUT_OF_RESOURCES);
++	status = BS->LocateHandle(ByProtocol, &file_system_guid, NULL, &size,
++	    handles);
++	if (EFI_ERROR(status)) {
++		free(handles);
++		return (status);
++	}
++
++	result = EFI_NOT_FOUND;
++	for (i = 0; i < size / sizeof(*handles); i++) {
++		dir = efi_lookup_devpath(handles[i]);
++		if (dir == NULL)
++			continue;
++		if (!efi_devpath_is_prefix((EFI_DEVICE_PATH *)&d->path, dir)) {
++			efi_close_devpath(handles[i]);
++			continue;
++		}
++		/* The length counts the end node, which goes. */
++		dirlen = efi_devpath_length(dir) - sizeof(EFI_DEVICE_PATH);
++		nodelen = sizeof(*node) + sizeof(ISOBOOT_LOADER);
++		file = malloc(dirlen + nodelen + sizeof(*node));
++		if (file == NULL) {
++			efi_close_devpath(handles[i]);
++			result = EFI_OUT_OF_RESOURCES;
++			break;
++		}
++		memcpy(file, dir, dirlen);
++		efi_close_devpath(handles[i]);
++		node = (EFI_DEVICE_PATH *)((char *)file + dirlen);
++		node->Type = MEDIA_DEVICE_PATH;
++		node->SubType = MEDIA_FILEPATH_DP;
++		SetDevicePathNodeLength(node, nodelen);
++		memcpy(node + 1, ISOBOOT_LOADER, sizeof(ISOBOOT_LOADER));
++		node = NextDevicePathNode(node);
++		SetDevicePathEndNode(node);
++
++		*image = NULL;
++		status = BS->LoadImage(FALSE, IH, file, NULL, 0, image);
++		free(file);
++		if (!EFI_ERROR(status)) {
++			result = status;
++			break;
++		}
++		/* Secure Boot's refusal leaves an image that can't start. */
++		if (*image != NULL)
++			(void)BS->UnloadImage(*image);
++		if (status != EFI_NOT_FOUND)
++			result = status;
++	}
++	free(handles);
++	return (result);
++}
++
++/* The command's arguments, for the image's boot program. */
++static CHAR16 *
++isoboot_options(EFI_HANDLE image, int argc, char *argv[])
++{
++	EFI_LOADED_IMAGE *li;
++	CHAR16 *opts;
++	size_t len, i, n;
++	int a;
++
++	if (argc == 0 || EFI_ERROR(BS->HandleProtocol(image,
++	    &loaded_image_guid, (void **)&li)))
++		return (NULL);
++	for (len = 0, a = 0; a < argc; a++)
++		len += strlen(argv[a]) + 1;
++	if ((opts = calloc(len, sizeof(*opts))) == NULL)
++		return (NULL);
++	for (n = 0, a = 0; a < argc; a++) {
++		if (n > 0)
++			opts[n++] = ' ';
++		for (i = 0; argv[a][i] != '\0'; i++)
++			opts[n++] = (unsigned char)argv[a][i];
++	}
++	li->LoadOptions = opts;
++	li->LoadOptionsSize = (n + 1) * sizeof(*opts);
++	return (opts);
++}
++
++/* Take everything back, when the image couldn't start or came back. */
++static void
++isoboot_undo(struct isodisk *d)
++{
++	bool busy = false;
++
++	if (d->blkio_installed) {
++		(void)BS->DisconnectController(d->handle, NULL, NULL);
++		if (EFI_ERROR(BS->UninstallProtocolInterface(d->handle,
++		    &block_io_guid, &d->blkio)))
++			busy = true;
++	}
++	if (d->path_installed && !busy &&
++	    EFI_ERROR(BS->UninstallProtocolInterface(d->handle, &devpath_guid,
++	    &d->path)))
++		busy = true;
++	/* Something still uses it: better lost memory than a wild pointer. */
++	if (busy)
++		return;
++	isodisc_free(&d->disc);
++	free(d);
++}
++
++COMMAND_SET(isoboot, "isoboot", "start a disc image file", command_isoboot);
++
++static int
++command_isoboot(int argc, char *argv[])
++{
++	struct isodisk *d;
++	EFI_HANDLE image;
++	EFI_STATUS status;
++	CHAR16 *opts;
++
++	if (argc < 2) {
++		snprintf(command_errbuf, sizeof(command_errbuf),
++		    "usage: isoboot file [argument ...]");
++		return (CMD_ERROR);
++	}
++	if ((d = calloc(1, sizeof(*d))) == NULL) {
++		snprintf(command_errbuf, sizeof(command_errbuf),
++		    "out of memory");
++		return (CMD_ERROR);
++	}
++	if (isoboot_open(d, argv[1]) != CMD_OK) {
++		isoboot_undo(d);
++		return (CMD_ERROR);
++	}
++	status = isoboot_publish(d);
++	if (!EFI_ERROR(status))
++		status = isoboot_load(d, &image);
++	if (EFI_ERROR(status)) {
++		if (status == EFI_NOT_FOUND)
++			snprintf(command_errbuf, sizeof(command_errbuf),
++			    "%s has no UEFI boot program for this computer",
++			    argv[1]);
++		else if (status == EFI_SECURITY_VIOLATION ||
++		    status == EFI_ACCESS_DENIED)
++			snprintf(command_errbuf, sizeof(command_errbuf),
++			    "Secure Boot doesn't allow %s", argv[1]);
++		else
++			snprintf(command_errbuf, sizeof(command_errbuf),
++			    "can't start %s: error %lu", argv[1],
++			    (unsigned long)EFI_ERROR_CODE(status));
++		isoboot_undo(d);
++		return (CMD_ERROR);
++	}
++	opts = isoboot_options(image, argc - 2, argv + 2);
++
++	dev_cleanup();
++	status = BS->StartImage(image, NULL, NULL);
++
++	/* Its boot loader was left, or failed; the image is unloaded. */
++	free(opts);
++	isoboot_undo(d);
++	snprintf(command_errbuf, sizeof(command_errbuf),
++	    "%s came back to the loader (status %lu)", argv[1],
++	    (unsigned long)EFI_ERROR_CODE(status));
++	return (CMD_ERROR);
++}
+diff --git a/stand/efi/loader/isoboot.h b/stand/efi/loader/isoboot.h
+new file mode 100644
+index 0000000..8275d72
+--- /dev/null
++++ b/stand/efi/loader/isoboot.h
+@@ -0,0 +1,64 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++
++#ifndef _ISOBOOT_H_
++#define	_ISOBOOT_H_
++
++/*
++ * Where an image is on its disk, as loader.efi tells the image's kernel: in
++ * the file /.nbiso of a Linux initial RAM file system for isoboot_linux.c,
++ * and as a preloaded file for isoboot_freebsd.c.  The former is built with
++ * no system headers, so this one uses the compiler's types.
++ */
++#define	ISOBOOT_MAGIC		0x31304f5349424eULL	/* "NBISO01" */
++#define	ISOBOOT_MAXEXTENTS	8192
++#define	ISOBOOT_PROBE_OFF	(16 * 2048)
++#define	ISOBOOT_PROBE_LEN	2048
++#define	ISOBOOT_INIT		"init"		/* the helper */
++#define	ISOBOOT_ORIG		"init.nbiso"	/* the image's own init */
++#define	ISOBOOT_MAP		".nbiso"
++#define	ISOBOOT_MAP_TYPE	"nbiso_map"	/* for FreeBSD's preload_* */
++
++struct isoboot_extent {
++	unsigned long long	off;	/* bytes from the start of the disk */
++	unsigned long long	len;	/* bytes */
++};
++
++struct isoboot_map {
++	unsigned long long	magic;
++	unsigned long long	size;	/* of the image, whole sectors */
++	unsigned long long	nextents;
++	/* The image from ISOBOOT_PROBE_OFF, to know the disk by. */
++	unsigned char		probe[ISOBOOT_PROBE_LEN];
++	struct isoboot_extent	ext[];
++};
++
++/* The room made for what is added to an initial RAM disk. */
++#define	ISOBOOT_TAIL		(2 * 1024 * 1024)
++
++#endif /* _ISOBOOT_H_ */
+diff --git a/stand/efi/loader/isoboot_bsd.c b/stand/efi/loader/isoboot_bsd.c
+new file mode 100644
+index 0000000..84e16c3
+--- /dev/null
++++ b/stand/efi/loader/isoboot_bsd.c
+@@ -0,0 +1,471 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++
++/*
++ * NextBSD: isoboot's additions to an image of a BSD system, whose kernel
++ * has to be told that its disc is a piece of a disk.  Each has another way:
++ *
++ * - FreeBSD's loader loads kernel modules, so it gets one that makes the
++ *   disc (isoboot_freebsd.c), if that is for the image's kernel;
++ *
++ * - NetBSD makes wedges, its partitions, anywhere on a disk when asked to.
++ *   A live system starts from a memory disk whose /etc/rc looks for the
++ *   disc, so that is made to ask first;
++ *
++ * - OpenBSD's kernel has neither, so it is changed (isoboot_openbsd.c).
++ *
++ * All that is changed is what the image's boot loader reads.
++ */
++
++#include <sys/param.h>
++#include <sys/endian.h>
++#include <sys/elf64.h>
++
++#include <stand.h>
++#include <bootstrap.h>
++
++#include <efi.h>
++#include <efilib.h>
++
++#include "isoboot_disc.h"
++#if defined(__amd64__) || defined(__aarch64__)
++#include "isoboot_module.h"	/* isoboot_module[], isoboot_module_len */
++#endif
++#if defined(__amd64__)
++#include "isoboot_openbsd.h"
++#include "isoboot_obsdcode.h"	/* isoboot_obsdcode[], ..._len */
++#endif
++
++/* A kernel in the image: an ELF file, and the symbols it has. */
++struct kernel {
++	struct isodisc	*d;
++	struct isofile	f;
++	uint8_t		*gz;	/* unpacked, if it is a .gz */
++	Elf64_Ehdr	eh;
++	Elf64_Phdr	*ph;
++	Elf64_Sym	*sym;
++	uint64_t	nsyms;
++	char		*str;
++	uint64_t	strsize;
++};
++
++static void
++kernel_close(struct kernel *k)
++{
++	free(k->ph);
++	isoboot_bigfree(k->sym);
++	isoboot_bigfree(k->str);
++	isoboot_bigfree(k->gz);
++}
++
++static int
++kernel_read(struct kernel *k, uint64_t off, void *buf, size_t len)
++{
++	if (off > k->f.size || len > k->f.size - off)
++		return (EINVAL);
++	if (k->gz == NULL)
++		return (isodisc_image(k->d, k->f.off + off, buf, len));
++	memcpy(buf, k->gz + off, len);
++	return (0);
++}
++
++/* The path is without a .gz, which is only looked for if gz is set. */
++static bool
++kernel_open(struct isodisc *d, const char *path, bool gz,
++    struct kernel *k)
++{
++	char name[64];
++	Elf64_Shdr *sh = NULL, *s;
++	size_t len;
++	int i;
++
++	memset(k, 0, sizeof(*k));
++	k->d = d;
++	if (!isodisc_find(d, path, &k->f)) {
++		snprintf(name, sizeof(name), "%s.gz", path);
++		if (!gz || !isodisc_find(d, name, &k->f) ||
++		    (k->gz = isoboot_gunzip(d, &k->f, &k->f.size)) == NULL)
++			return (false);
++	}
++	if (kernel_read(k, 0, &k->eh, sizeof(k->eh)) != 0 ||
++	    !IS_ELF(k->eh) || k->eh.e_ident[EI_CLASS] != ELFCLASS64 ||
++	    k->eh.e_ident[EI_DATA] != ELFDATA2LSB ||
++	    k->eh.e_phentsize != sizeof(Elf64_Phdr) ||
++	    k->eh.e_shentsize != sizeof(Elf64_Shdr))
++		goto bad;
++
++	len = k->eh.e_phnum * sizeof(Elf64_Phdr);
++	if ((k->ph = malloc(len)) == NULL ||
++	    kernel_read(k, k->eh.e_phoff, k->ph, len) != 0)
++		goto bad;
++	len = k->eh.e_shnum * sizeof(Elf64_Shdr);
++	if ((sh = malloc(len)) == NULL ||
++	    kernel_read(k, k->eh.e_shoff, sh, len) != 0)
++		goto bad;
++	for (i = 0, s = NULL; i < k->eh.e_shnum; i++)
++		if (sh[i].sh_type == SHT_SYMTAB)
++			s = &sh[i];
++	if (s == NULL || s->sh_link >= k->eh.e_shnum ||
++	    s->sh_size > 64 * 1024 * 1024 ||
++	    sh[s->sh_link].sh_size > 64 * 1024 * 1024)
++		goto bad;
++	k->nsyms = s->sh_size / sizeof(Elf64_Sym);
++	k->sym = isoboot_bigalloc(s->sh_size);
++	k->strsize = sh[s->sh_link].sh_size;
++	k->str = isoboot_bigalloc(k->strsize + 1);
++	if (k->sym == NULL || k->str == NULL ||
++	    kernel_read(k, s->sh_offset, k->sym, s->sh_size) != 0 ||
++	    kernel_read(k, sh[s->sh_link].sh_offset, k->str,
++	    k->strsize) != 0)
++		goto bad;
++	k->str[k->strsize] = '\0';
++	free(sh);
++	return (true);
++bad:
++	free(sh);
++	kernel_close(k);
++	return (false);
++}
++
++static const Elf64_Sym *
++kernel_sym(const struct kernel *k, const char *name)
++{
++	uint64_t i;
++
++	for (i = 0; i < k->nsyms; i++)
++		if (k->sym[i].st_shndx != SHN_UNDEF &&
++		    k->sym[i].st_name < k->strsize &&
++		    strcmp(k->str + k->sym[i].st_name, name) == 0)
++			return (&k->sym[i]);
++	return (NULL);
++}
++
++/* Where in the file the byte for a kernel address is, or 0. */
++static uint64_t
++kernel_at(const struct kernel *k, uint64_t va, size_t len)
++{
++	const Elf64_Phdr *p;
++	int i;
++
++	for (i = 0; i < k->eh.e_phnum; i++) {
++		p = &k->ph[i];
++		if (p->p_type == PT_LOAD && va >= p->p_vaddr &&
++		    len <= p->p_filesz &&
++		    va - p->p_vaddr <= p->p_filesz - len &&
++		    p->p_offset + p->p_filesz <= k->f.size)
++			return (p->p_offset + (va - p->p_vaddr));
++	}
++	return (0);
++}
++
++/*
++ * FreeBSD.  The module and the map become files in the disc's root, and the
++ * loader's defaults say to load them: they are read by every loader there
++ * has been, and before what the image itself sets.
++ */
++static bool
++freebsd_module(struct isodisc *d)
++{
++#if defined(__amd64__) || defined(__aarch64__)
++	static const char lines[] =
++	    "\n# Added in memory by isoboot, not in the image.\n"
++	    "nbiso_load=\"YES\"\n"
++	    "nbiso_name=\"/NBISO.KO\"\n"
++	    "nbiso_map_load=\"YES\"\n"
++	    "nbiso_map_name=\"/NBISO.MAP\"\n"
++	    "nbiso_map_type=\"" ISOBOOT_MAP_TYPE "\"\n";
++	const Elf64_Sym *s;
++	struct isofile conf;
++	struct kernel k;
++	uint8_t *copy, *map, *mod;
++	uint64_t at, size;
++	uint32_t version = 0;
++
++	if (!isodisc_find(d, "boot/defaults/loader.conf", &conf))
++		return (false);
++	if (!kernel_open(d, "boot/kernel/kernel", true, &k))
++		return (false);
++	s = kernel_sym(&k, "osreldate");
++	if (s != NULL && (at = kernel_at(&k, s->st_value, 4)) != 0)
++		(void)kernel_read(&k, at, &version, sizeof(version));
++	kernel_close(&k);
++	if (version / 100000 != 14 && version / 100000 != 15 &&
++	    version / 100000 != 27)
++		return (false);
++
++	size = conf.size + sizeof(lines) - 1;
++	copy = isoboot_bigalloc(roundup2(size, CD_BLOCK));
++	mod = isoboot_bigalloc(roundup2(isoboot_module_len, CD_BLOCK));
++	map = isoboot_bigalloc(roundup2(d->maplen, CD_BLOCK));
++	if (copy == NULL || mod == NULL || map == NULL ||
++	    isodisc_image(d, conf.off, copy, conf.size) != 0) {
++		isoboot_bigfree(copy);
++		isoboot_bigfree(mod);
++		isoboot_bigfree(map);
++		return (false);
++	}
++	memcpy(copy + conf.size, lines, sizeof(lines) - 1);
++	memcpy(mod, isoboot_module, isoboot_module_len);
++	memcpy(map, d->map, d->maplen);
++	/* A file without a use is no harm, should there be no room. */
++	return (isodisc_add(d, "NBISO.KO", mod, isoboot_module_len) &&
++	    isodisc_add(d, "NBISO.MAP", map, d->maplen) &&
++	    isodisc_replace(d, &conf, copy, size));
++#else
++	return (false);
++#endif
++}
++
++/*
++ * NetBSD.  The memory disk is an FFS image, compressed or not, and a file's
++ * contents can be changed in place if they stay as long, so the commands go
++ * where /etc/rc has its opening comment.
++ *
++ * They wait for the disk, know it by the volume's creation date, make the
++ * wedge, and put that in the place of the disk's partition a.  A wedge
++ * can't be over another one, so those the file is in go first.
++ */
++static const char netbsd_rc[] =
++    "#!/bin/sh\n"
++    "(PATH=/rescue:/bin:/sbin:/usr/bin:/usr/sbin;s=%ju;n=%ju\n"
++    "while sleep 1;do for d in $(sysctl -n hw.disknames);do\n"
++    "case $d in dk*|md*|cd*|fd*|vnd*)continue;;esac\n"
++    "[ \"$(dd if=/dev/r${d}d bs=512 skip=$((s+65)) count=1|"
++    "dd bs=1 skip=301 count=16)\" = %s ]||continue\n"
++    "dkctl $d listwedges|while read -r l;do\n"
++    "b=${l##* at };b=${b%%%%,*};c=${l%% blocks at*};c=${c##* }\n"
++    "[ $b -lt $((s+n)) ]&&[ $((b+c)) -gt $s ]&&"
++    "dkctl $d delwedge ${l%%%%:*};done\n"
++    "w=$(dkctl $d addwedge nbiso $s $n cd9660);w=${w%%%% *}\n"
++    "[ \"$w\" ]&&rm -f /dev/${d}a&&ln -s $w /dev/${d}a&&exit\n"
++    "done;done)>/dev/null 2>&1 &\n";
++
++static bool
++netbsd_script(struct isodisc *d, uint8_t *fs, uint64_t size)
++{
++	char script[1024], date[17];
++	uint64_t i;
++	size_t end, len, room;
++	const char *p;
++	int n;
++
++	memcpy(date, d->map->probe + 813, 16);	/* ISO 9660, 8.4.26 */
++	date[16] = '\0';
++	for (i = 0; i < 16; i++)
++		if (date[i] < '0' || date[i] > '9')
++			return (false);
++	n = snprintf(script, sizeof(script), netbsd_rc,
++	    (uintmax_t)(d->map->ext[0].off / 512),
++	    (uintmax_t)(d->map->size / 512), date);
++	if (n < 0 || (size_t)n >= sizeof(script) - 2)
++		return (false);
++	len = n;
++
++	/* FFS has a file's data at a multiple of its fragment size. */
++	for (i = 0; i + 8192 <= size; i += 512) {
++		p = (const char *)fs + i;
++		if (memcmp(p, "#!/bin/sh\n#", 11) != 0)
++			continue;
++		for (end = 10; p[end] == '#'; end++)
++			while (end < 8191 && p[end] != '\n')
++				end++;
++		room = end;
++		if (room < len + 2 || room >= 8192)
++			continue;
++		/* The one that looks for a disc. */
++		for (; end < 8192 - 10; end++)
++			if (memcmp(p + end, "cd9660", 6) == 0)
++				break;
++		if (end == 8192 - 10)
++			continue;
++		memcpy(fs + i, script, len);
++		memset(fs + i + len, '#', room - len - 1);
++		fs[i + room - 1] = '\n';
++		return (true);
++	}
++	return (false);
++}
++
++struct netbsd {
++	int	done;
++};
++
++static bool
++netbsd_one(struct isodisc *d, const char *name, const struct isofile *f,
++    void *arg)
++{
++	struct netbsd *nb = arg;
++	uint8_t head[2], *fs;
++	const char *dot;
++	uint64_t size;
++
++	dot = strrchr(name, '.');
++	if (dot == NULL || (strcasecmp(dot, ".fs") != 0 &&
++	    strcasecmp(dot, ".gz") != 0 && strcasecmp(dot, ".ffs") != 0 &&
++	    strcasecmp(dot, ".kmod") != 0) || f->size < 1024 * 1024 ||
++	    f->size > 512 * 1024 * 1024 ||
++	    isodisc_image(d, f->off, head, sizeof(head)) != 0)
++		return (true);
++	if (head[0] == 0x1f && head[1] == 0x8b)
++		fs = isoboot_gunzip(d, f, &size);
++	else {
++		size = f->size;
++		fs = isoboot_bigalloc(roundup2(size, CD_BLOCK));
++		if (fs != NULL && isodisc_image(d, f->off, fs,
++		    roundup2(size, CD_BLOCK)) != 0) {
++			isoboot_bigfree(fs);
++			fs = NULL;
++		}
++	}
++	if (fs == NULL)
++		return (true);
++	/* The boot loader takes a compressed file and one that isn't. */
++	if (!netbsd_script(d, fs, size)) {
++		isoboot_bigfree(fs);
++		return (true);
++	}
++	if (isodisc_replace(d, f, fs, size))
++		nb->done++;
++	return (true);
++}
++
++/* OpenBSD: the code of isoboot_openbsd.c, and the two calls to it. */
++#if defined(__amd64__)
++/* Have the one call to a function in another go somewhere else. */
++static bool
++openbsd_call(struct kernel *k, const Elf64_Sym *in, uint64_t to, uint64_t new)
++{
++	uint8_t *code, rel[4];
++	uint64_t at, i, found = 0;
++	int n = 0;
++
++	if (in->st_size < 5 || in->st_size > 65536 ||
++	    (at = kernel_at(k, in->st_value, in->st_size)) == 0 ||
++	    (code = malloc(in->st_size)) == NULL)
++		return (false);
++	if (kernel_read(k, at, code, in->st_size) == 0) {
++		for (i = 0; i + 5 <= in->st_size; i++) {
++			if (code[i] == 0xe8 && in->st_value + i + 5 +
++			    (int64_t)(int32_t)le32dec(code + i + 1) == to) {
++				found = i;
++				n++;
++			}
++		}
++	}
++	free(code);
++	if (n != 1)
++		return (false);
++	le32enc(rel, (uint32_t)(new - (in->st_value + found + 5)));
++	return (isodisc_patch(k->d, k->f.off + at + found + 1, rel, sizeof(rel)));
++}
++
++static bool
++openbsd_kernel(struct isodisc *d, const char *path)
++{
++	static const char *const names[] = { "readdoslabel",
++	    "readdisksector", "setroot", "parsedisk", "tsleep_nsec",
++	    "bootduid", "readdisklabel", "diskconf", "nfs_boot_init" };
++	const Elf64_Sym *s[nitems(names)];
++	struct nbiso_obsd nb;
++	struct kernel k;
++	uint8_t *code = NULL;
++	uint64_t at, hash, here;
++	size_t i, len = isoboot_obsdcode_len, off;
++	bool ok = false;
++
++	if (!kernel_open(d, path, false, &k))
++		return (false);
++	for (i = 0; i < nitems(names); i++)
++		if ((s[i] = kernel_sym(&k, names[i])) == NULL)
++			goto out;
++	if (s[8]->st_size < len || (s[8]->st_value & 15) != 0 ||
++	    (at = kernel_at(&k, s[8]->st_value, len)) == 0 ||
++	    (code = malloc(len)) == NULL)
++		goto out;
++	memcpy(code, isoboot_obsdcode, len);
++	for (off = 0; ; off += 8) {
++		if (off + sizeof(nb) > len)
++			goto out;
++		memcpy(&nb, code + off, sizeof(nb));
++		if (nb.magic == NBISO_OBSD_MAGIC)
++			break;
++	}
++	hash = NBISO_HASH_INIT;
++	for (i = 0; i < ISOBOOT_PROBE_LEN; i++)
++		hash = NBISO_HASH(hash, d->map->probe[i]);
++	nb.off = d->map->ext[0].off;
++	nb.size = rounddown2(d->map->size, CD_BLOCK);
++	nb.hash = hash;
++	nb.readdoslabel = s[0]->st_value;
++	nb.readdisksector = s[1]->st_value;
++	nb.setroot = s[2]->st_value;
++	nb.parsedisk = s[3]->st_value;
++	nb.tsleep_nsec = s[4]->st_value;
++	nb.bootduid = s[5]->st_value;
++	memcpy(code + off, &nb, sizeof(nb));
++
++	/* The code first: a call to it that isn't there is no harm. */
++	here = s[8]->st_value + off;
++	ok = isodisc_patch(d, k.f.off + at, code, len) &&
++	    openbsd_call(&k, s[6], nb.readdoslabel, here + nb.label) &&
++	    openbsd_call(&k, s[7], nb.setroot, here + nb.root);
++out:
++	free(code);
++	kernel_close(&k);
++	return (ok);
++}
++#endif
++
++enum isoboot_os
++isoboot_bsd(struct isodisc *d)
++{
++	struct netbsd nb = { 0 };
++	struct isofile f;
++	bool whole = d->map->nextents == 1;
++
++	if (isodisc_find(d, "boot/defaults/loader.conf", &f))
++		return (freebsd_module(d) ? ISOBOOT_READY : ISOBOOT_ALONE);
++
++	/* NetBSD: its boot loader's settings are in the root. */
++	if (isodisc_find(d, "boot.cfg", &f) &&
++	    isodisc_find(d, "netbsd", &f)) {
++		if (whole)
++			isodisc_walk(d, netbsd_one, &nb);
++		return (nb.done != 0 ? ISOBOOT_READY : ISOBOOT_ALONE);
++	}
++
++	if (isodisc_find(d, "etc/boot.conf", &f) &&
++	    isodisc_find(d, "bsd", &f)) {
++#if defined(__amd64__)
++		if (whole && openbsd_kernel(d, "bsd"))
++			return (ISOBOOT_READY);
++#endif
++		return (ISOBOOT_ALONE);
++	}
++	return (ISOBOOT_OTHER);
++}
+diff --git a/stand/efi/loader/isoboot_disc.c b/stand/efi/loader/isoboot_disc.c
+new file mode 100644
+index 0000000..bdaaaa0
+--- /dev/null
++++ b/stand/efi/loader/isoboot_disc.c
+@@ -0,0 +1,739 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++
++/*
++ * NextBSD: isoboot's disc, which the firmware and the image's own boot
++ * loader read: the image, from where its file is on the disk, with changes on
++ * top.  The image itself is never written to.
++ *
++ * A file is changed by moving it: its directory records are made to say that
++ * it is past the end of the image, where its new contents are.
++ */
++
++#include <sys/param.h>
++#include <sys/disk.h>
++#include <sys/endian.h>
++#include <sys/stat.h>
++
++#include <stand.h>
++#include <bootstrap.h>
++#include <disk.h>
++
++#include <efi.h>
++#include <efilib.h>
++
++#include "isoboot_disc.h"
++
++#define	BOUNCE		(256 * 1024)
++#define	MAX_DIR		(1024 * 1024)
++#define	MAX_DEPTH	6
++#define	MAX_DIRS	1000
++
++/* ISO 9660 (ECMA-119), 9.1: a directory record. */
++#define	REC_LEN		0
++#define	REC_EXTENT	2
++#define	REC_SIZE	10
++#define	REC_FLAGS	25
++#define	REC_FLAG_DIR	0x02
++#define	REC_FLAG_MULTI	0x80
++#define	REC_NAMELEN	32
++#define	REC_NAME	33
++
++/*
++ * Memory from the firmware, for what the loader's heap has no room for.
++ * The size is kept in front.
++ */
++void *
++isoboot_bigalloc(size_t size)
++{
++	EFI_PHYSICAL_ADDRESS pa;
++	UINTN pages;
++
++	pages = EFI_SIZE_TO_PAGES(size + 64);
++	if (EFI_ERROR(BS->AllocatePages(AllocateAnyPages, EfiLoaderData,
++	    pages, &pa)))
++		return (NULL);
++	*(UINTN *)(uintptr_t)pa = pages;
++	return ((char *)(uintptr_t)pa + 64);
++}
++
++void
++isoboot_bigfree(void *p)
++{
++	UINTN *pages;
++
++	if (p == NULL)
++		return;
++	pages = (UINTN *)(void *)((char *)p - 64);
++	(void)BS->FreePages((EFI_PHYSICAL_ADDRESS)(uintptr_t)pages, *pages);
++}
++
++/* Any bytes of the disk the file is on. */
++static int
++raw_read(struct isodisc *d, uint64_t off, uint8_t *buf, size_t len)
++{
++	EFI_BLOCK_IO_MEDIA *m = d->raw->Media;
++	uint8_t *to;
++	uint64_t lba;
++	size_t n, skip, want;
++
++	for (; len > 0; off += n, buf += n, len -= n) {
++		lba = off / m->BlockSize;
++		skip = off % m->BlockSize;
++		if (skip == 0 && len >= m->BlockSize && (m->IoAlign <= 1 ||
++		    (uintptr_t)buf % m->IoAlign == 0)) {
++			n = want = MIN(rounddown(len, m->BlockSize),
++			    8 * 1024 * 1024);
++			to = buf;
++		} else {
++			want = MIN(roundup(skip + len, m->BlockSize), BOUNCE);
++			n = MIN(want - skip, len);
++			to = d->bounce;
++		}
++		if (EFI_ERROR(d->raw->ReadBlocks(d->raw, m->MediaId, lba,
++		    want, to)))
++			return (EIO);
++		if (to == d->bounce)
++			memcpy(buf, to + skip, n);
++	}
++	return (0);
++}
++
++/* The image as it is; zeros past its end. */
++int
++isodisc_image(void *disc, uint64_t off, void *buf, size_t len)
++{
++	struct isodisc *d = disc;
++	struct isoboot_map *m = d->map;
++	uint8_t *p = buf;
++	uint64_t at, i;
++	size_t n;
++	int rc;
++
++	if (off >= d->image || len > d->image - off) {
++		n = off >= d->image ? 0 : d->image - off;
++		memset(p + n, 0, len - n);
++		len = n;
++	}
++	if (len == 0)
++		return (0);
++	at = off;
++	for (i = 0; i < m->nextents && len > 0; i++) {
++		if (at >= m->ext[i].len) {
++			at -= m->ext[i].len;
++			continue;
++		}
++		n = MIN(len, m->ext[i].len - at);
++		if ((rc = raw_read(d, m->ext[i].off + at, p, n)) != 0)
++			return (rc);
++		p += n;
++		len -= n;
++		at = 0;
++	}
++	memset(p, 0, len);
++	return (0);
++}
++
++static int
++region_read(struct isodisc *d, struct isoregion *r, uint64_t off,
++    uint8_t *p, size_t len)
++{
++	uint64_t pad;
++	size_t n;
++	int rc;
++
++	if (r->mem != NULL) {
++		memcpy(p, r->mem + off, len);
++		return (0);
++	}
++	pad = roundup2(r->srclen, CD_BLOCK);
++	if (off < r->srclen) {
++		n = MIN(len, r->srclen - off);
++		if ((rc = isodisc_image(d, r->src + off, p, n)) != 0)
++			return (rc);
++		off += n;
++		p += n;
++		len -= n;
++	}
++	if (len > 0 && off < pad) {
++		n = MIN(len, pad - off);
++		memset(p, 0, n);
++		off += n;
++		p += n;
++		len -= n;
++	}
++	if (len == 0)
++		return (0);
++	if (!r->made) {
++		/* Zeros are nothing to Linux, should this fail. */
++		r->made = true;
++		r->tail = isoboot_bigalloc(ISOBOOT_TAIL);
++		if (r->tail != NULL)
++			(void)isoboot_initrd_tail(d, r->src, r->srclen,
++			    r->tail);
++	}
++	if (r->tail != NULL)
++		memcpy(p, r->tail + (off - pad), len);
++	else
++		memset(p, 0, len);
++	return (0);
++}
++
++/* The disc: the image with its changes. */
++int
++isodisc_read(struct isodisc *d, uint64_t off, void *buf, size_t len)
++{
++	struct isopatch *q;
++	struct isoregion *r;
++	uint64_t from, to;
++	int i, rc;
++
++	if ((rc = isodisc_image(d, off, buf, len)) != 0)
++		return (rc);
++	for (i = 0; i < d->nregions; i++) {
++		r = &d->region[i];
++		from = MAX(off, r->off);
++		to = MIN(off + len, r->off + r->len);
++		if (from < to && (rc = region_read(d, r, from - r->off,
++		    (uint8_t *)buf + (from - off), to - from)) != 0)
++			return (rc);
++	}
++	for (i = 0; i < d->npatches; i++) {
++		q = &d->patch[i];
++		from = MAX(off, q->off);
++		to = MIN(off + len, q->off + q->len);
++		if (from < to)
++			memcpy((uint8_t *)buf + (from - off),
++			    q->data + (from - q->off), to - from);
++	}
++	return (0);
++}
++
++struct mapping {
++	struct isoboot_map *map;
++	uint64_t	base;
++	uint64_t	total;
++};
++
++static int
++map_add(void *arg, uint64_t off, uint64_t len)
++{
++	struct mapping *m = arg;
++	struct isoboot_extent *e;
++
++	off += m->base;
++	m->total += len;
++	e = &m->map->ext[m->map->nextents];
++	if (m->map->nextents > 0 && e[-1].off + e[-1].len == off) {
++		e[-1].len += len;
++		return (0);
++	}
++	if (m->map->nextents == ISOBOOT_MAXEXTENTS)
++		return (E2BIG);
++	e->off = off;
++	e->len = len;
++	m->map->nextents++;
++	return (0);
++}
++
++/*
++ * Find where an open file is on its disk.  Returns 0, or why the image can't
++ * be used from there: a file system without a way to tell (ZFS, or anything
++ * compressed or encrypted), or a disk that isn't the firmware's.
++ */
++int
++isodisc_map(struct isodisc *d, int fd, uint64_t size)
++{
++	struct open_file *f = fd2open_file(fd);
++	struct disk_devdesc *dev;
++	struct isoboot_extent *last;
++	struct mapping m;
++	uint8_t *a, *b;
++	pdinfo_t *pd;
++	uint32_t bs;
++	int rc, i;
++
++	if (f == NULL || f->f_dev != &efipart_hddev || f->f_ops == NULL)
++		return (EOPNOTSUPP);
++	dev = f->f_devdata;
++	pd = efiblk_get_pdinfo((struct devdesc *)dev);
++	if (pd == NULL || pd->pd_blkio == NULL)
++		return (ENXIO);
++	bs = pd->pd_blkio->Media->BlockSize;
++
++	memset(&m, 0, sizeof(m));
++	m.base = dev->d_offset * bs;
++	m.map = calloc(1, sizeof(*m.map) + (ISOBOOT_MAXEXTENTS + 1) *
++	    sizeof(m.map->ext[0]));
++	if (m.map == NULL)
++		return (ENOMEM);
++	if (f->f_ops == &dosfs_fsops)
++		rc = dos_extents(f, map_add, &m);
++	else if (f->f_ops == &exfat_fsops)
++		rc = exfat_extents(f, map_add, &m);
++#ifdef LOADER_UFS_SUPPORT
++	else if (f->f_ops == &ufs_fsops)
++		rc = ufs_extents(f, map_add, &m);
++#endif
++	else
++		rc = EOPNOTSUPP;
++	if (rc == 0 && (m.total < size || m.map->nextents == 0))
++		rc = EINVAL;
++	if (rc != 0) {
++		free(m.map);
++		return (rc);
++	}
++	/* Whole blocks of the disk; what is past the file's end is unused. */
++	last = &m.map->ext[m.map->nextents - 1];
++	last->len = roundup(last->len, MAX(bs, 512));
++
++	d->raw = pd->pd_blkio;
++	d->map = m.map;
++	d->maplen = sizeof(*m.map) + m.map->nextents * sizeof(m.map->ext[0]);
++	d->image = roundup2(size, CD_BLOCK);
++	d->size = d->image;
++	m.map->magic = ISOBOOT_MAGIC;
++	m.map->size = roundup2(size, 512);
++	d->bouncemem = isoboot_bigalloc(BOUNCE + EFI_PAGE_SIZE);
++	a = malloc(ISOBOOT_PROBE_LEN);
++	b = malloc(ISOBOOT_PROBE_LEN);
++	if (d->bouncemem == NULL || a == NULL || b == NULL) {
++		rc = ENOMEM;
++		goto out;
++	}
++	d->bounce = (uint8_t *)roundup2((uintptr_t)d->bouncemem,
++	    EFI_PAGE_SIZE);
++
++	/*
++	 * What the file system reads has to be what is there: at the volume
++	 * descriptor, and at the end.
++	 */
++	rc = EINVAL;
++	for (i = 0; i < 2; i++) {
++		uint64_t off = i == 0 ? size - MIN(size, ISOBOOT_PROBE_LEN) :
++		    ISOBOOT_PROBE_OFF;
++
++		if (size < ISOBOOT_PROBE_OFF + ISOBOOT_PROBE_LEN)
++			goto out;
++		if (lseek(fd, off, SEEK_SET) != (off_t)off ||
++		    read(fd, a, ISOBOOT_PROBE_LEN) != ISOBOOT_PROBE_LEN ||
++		    isodisc_image(d, off, b, ISOBOOT_PROBE_LEN) != 0 ||
++		    memcmp(a, b, ISOBOOT_PROBE_LEN) != 0)
++			goto out;
++	}
++	memcpy(m.map->probe, a, ISOBOOT_PROBE_LEN);
++	rc = 0;
++out:
++	free(a);
++	free(b);
++	if (rc != 0) {
++		free(d->map);
++		isoboot_bigfree(d->bouncemem);
++		d->map = NULL;
++		d->bouncemem = NULL;
++		d->raw = NULL;
++	}
++	return (rc);
++}
++
++bool
++isodisc_patch(struct isodisc *d, uint64_t off, const void *data,
++    uint32_t len)
++{
++	struct isopatch *q;
++
++	if (d->npatches == ISODISC_PATCHES)
++		return (false);
++	q = &d->patch[d->npatches];
++	if ((q->data = malloc(len)) == NULL)
++		return (false);
++	memcpy(q->data, data, len);
++	q->off = off;
++	q->len = len;
++	d->npatches++;
++	return (true);
++}
++
++/* Room past the end of the image and of what is there already. */
++struct isoregion *
++isodisc_region(struct isodisc *d, uint64_t len)
++{
++	struct isoregion *r;
++
++	len = roundup2(len, CD_BLOCK);
++	/* A record has the block number in 32 bits, and so has the disc. */
++	if (d->nregions == ISODISC_REGIONS ||
++	    (d->size + len) / CD_BLOCK > UINT32_MAX)
++		return (NULL);
++	r = &d->region[d->nregions++];
++	memset(r, 0, sizeof(*r));
++	r->off = d->size;
++	r->len = len;
++	d->size += len;
++	return (r);
++}
++
++/* ISO 9660, 7.3.3: a number in both byte orders. */
++static void
++both32(uint8_t *p, uint32_t v)
++{
++	le32enc(p, v);
++	be32enc(p + 4, v);
++}
++
++/* Have all of a file's directory records say it is in a region. */
++bool
++isodisc_move(struct isodisc *d, const struct isofile *f,
++    const struct isoregion *r, uint64_t size)
++{
++	uint8_t v[16];
++	int i;
++
++	if (size > UINT32_MAX)
++		return (false);
++	both32(v, r->off / CD_BLOCK);
++	both32(v + 8, size);
++	for (i = 0; i < f->nrecs; i++)
++		if (!isodisc_patch(d, f->rec[i] + REC_EXTENT, v, sizeof(v)))
++			return (false);
++	return (true);
++}
++
++/* mem, from isoboot_bigalloc() in whole blocks, is the disc's from now on. */
++bool
++isodisc_replace(struct isodisc *d, const struct isofile *f, uint8_t *mem,
++    uint64_t size)
++{
++	struct isoregion *r;
++
++	if ((r = isodisc_region(d, size)) == NULL)
++		return (false);
++	r->mem = mem;
++	return (isodisc_move(d, f, r, size));
++}
++
++/*
++ * The trees of the disc: the primary one (which Rock Ridge names are in,
++ * too), and Joliet's.  Returns the root's record.
++ */
++static bool
++tree_root(struct isodisc *d, int joliet, uint8_t root[34], uint64_t *at)
++{
++	uint8_t vd[CD_BLOCK];
++	uint64_t off;
++
++	for (off = 16 * CD_BLOCK; off < 32 * CD_BLOCK; off += CD_BLOCK) {
++		if (isodisc_image(d, off, vd, sizeof(vd)) != 0 ||
++		    memcmp(vd + 1, "CD001", 5) != 0 || vd[0] == 255)
++			return (false);
++		/* 8.5.6: Joliet's escape sequences. */
++		if (vd[0] == (joliet ? 2 : 1) && (!joliet ||
++		    (vd[88] == '%' && vd[89] == '/'))) {
++			memcpy(root, vd + 156, 34);
++			if (at != NULL)
++				*at = off + 156;
++			return (true);
++		}
++	}
++	return (false);
++}
++
++/* A record's name without its version, as ASCII. */
++static void
++rec_name(const uint8_t *rec, int joliet, char *name, size_t room)
++{
++	const uint8_t *p = rec + REC_NAME;
++	size_t i, n = 0, len = rec[REC_NAMELEN];
++
++	for (i = 0; i < len && n < room - 1; i++) {
++		if (joliet) {
++			if (++i >= len)
++				break;
++			name[n++] = p[i - 1] == 0 ? p[i] : '?';
++		} else
++			name[n++] = p[i];
++	}
++	name[n] = '\0';
++	if (n >= 2 && name[n - 2] == ';')
++		name[n -= 2] = '\0';
++	if (n >= 2 && name[n - 1] == '.')
++		name[n - 1] = '\0';
++}
++
++/* The Rock Ridge name, if it is in the record itself (RRIP 4.1.4). */
++static void
++rec_rrname(const uint8_t *rec, char *name, size_t room)
++{
++	size_t i, len, n;
++
++	i = REC_NAME + rec[REC_NAMELEN];
++	i += i & 1;
++	for (; i + 5 <= rec[REC_LEN]; i += len) {
++		len = rec[i + 2];
++		if (len < 4 || i + len > rec[REC_LEN])
++			return;
++		if (rec[i] == 'N' && rec[i + 1] == 'M' && rec[i + 4] == 0) {
++			n = MIN(len - 5, room - 1);
++			memcpy(name, rec + i + 5, n);
++			name[n] = '\0';
++			return;
++		}
++	}
++}
++
++/*
++ * Each entry of a directory given by its record, until the callback returns
++ * false.
++ */
++typedef bool rec_cb_t(struct isodisc *, uint64_t at, const uint8_t *rec,
++    const char *name, const char *rrname, void *arg);
++
++static bool
++dir_each(struct isodisc *d, const uint8_t *dir, int joliet, rec_cb_t *cb,
++    void *arg)
++{
++	char name[256], rrname[256];
++	uint8_t *buf, *rec;
++	uint64_t base;
++	uint32_t i, size;
++	bool more = true;
++
++	base = (uint64_t)le32dec(dir + REC_EXTENT) * CD_BLOCK;
++	size = le32dec(dir + REC_SIZE);
++	if (size == 0 || size > MAX_DIR || base >= d->image)
++		return (true);
++	size = roundup2(size, CD_BLOCK);
++	if ((buf = isoboot_bigalloc(size)) == NULL)
++		return (true);
++	if (isodisc_image(d, base, buf, size) != 0)
++		size = 0;
++	for (i = 0; more && i + 34 <= size; ) {
++		rec = buf + i;
++		if (rec[REC_LEN] == 0) {
++			i = roundup2(i + 1, CD_BLOCK);
++			continue;
++		}
++		if (rec[REC_LEN] < 34 || i + rec[REC_LEN] > size ||
++		    REC_NAME + rec[REC_NAMELEN] > rec[REC_LEN])
++			break;
++		/* The directory itself and its parent are 0 and 1. */
++		if (rec[REC_NAMELEN] != 1 || rec[REC_NAME] > 1) {
++			rec_name(rec, joliet, name, sizeof(name));
++			strlcpy(rrname, name, sizeof(rrname));
++			if (!joliet)
++				rec_rrname(rec, rrname, sizeof(rrname));
++			more = cb(d, base + i, rec, name, rrname, arg);
++		}
++		i += rec[REC_LEN];
++	}
++	isoboot_bigfree(buf);
++	return (more);
++}
++
++struct lookup {
++	const char	*name;
++	size_t		len;
++	uint8_t		rec[34];
++	uint64_t	at;
++	bool		found;
++};
++
++static bool
++lookup_one(struct isodisc *d __unused, uint64_t at, const uint8_t *rec,
++    const char *name, const char *rrname, void *arg)
++{
++	struct lookup *l = arg;
++
++	if ((strlen(rrname) != l->len ||
++	    strncasecmp(rrname, l->name, l->len) != 0) &&
++	    (strlen(name) != l->len ||
++	    strncasecmp(name, l->name, l->len) != 0))
++		return (true);
++	memcpy(l->rec, rec, sizeof(l->rec));
++	l->at = at;
++	l->found = true;
++	return (false);
++}
++
++/* A file by its path, "boot/kernel/kernel", in any letter case. */
++bool
++isodisc_find(struct isodisc *d, const char *path, struct isofile *f)
++{
++	struct lookup l;
++	const char *p, *next;
++	uint8_t dir[34];
++	uint64_t off;
++	int joliet;
++
++	memset(f, 0, sizeof(*f));
++	for (joliet = 0; joliet < 2; joliet++) {
++		if (!tree_root(d, joliet, dir, NULL))
++			continue;
++		for (p = path; ; p = next + 1) {
++			memset(&l, 0, sizeof(l));
++			next = strchr(p, '/');
++			l.name = p;
++			l.len = next != NULL ? (size_t)(next - p) : strlen(p);
++			(void)dir_each(d, dir, joliet, lookup_one, &l);
++			if (!l.found || next == NULL)
++				break;
++			memcpy(dir, l.rec, sizeof(dir));
++		}
++		if (!l.found || (l.rec[REC_FLAGS] &
++		    (REC_FLAG_DIR | REC_FLAG_MULTI)) != 0)
++			continue;
++		off = (uint64_t)le32dec(l.rec + REC_EXTENT) * CD_BLOCK;
++		if (f->nrecs != 0 && off != f->off)
++			continue;
++		f->off = off;
++		f->size = le32dec(l.rec + REC_SIZE);
++		f->rec[f->nrecs++] = l.at;
++	}
++	return (f->nrecs != 0);
++}
++
++struct walk {
++	bool		(*cb)(struct isodisc *, const char *,
++			    const struct isofile *, void *);
++	void		*arg;
++	int		joliet;
++	int		depth;
++	int		dirs;
++};
++
++static bool
++walk_one(struct isodisc *d, uint64_t at, const uint8_t *rec,
++    const char *name __unused, const char *rrname, void *arg)
++{
++	/* Large, and never what is looked for. */
++	static const char *const skip[] = { "pool", "dists", "packages",
++	    "repodata", "sets", "doc", "sources", "usr", "dev" };
++	struct walk *w = arg;
++	struct isofile f;
++	size_t i;
++	bool more;
++
++	if ((rec[REC_FLAGS] & REC_FLAG_DIR) != 0) {
++		for (i = 0; i < nitems(skip); i++)
++			if (strcasecmp(rrname, skip[i]) == 0)
++				return (true);
++		if (w->depth == MAX_DEPTH || ++w->dirs > MAX_DIRS)
++			return (true);
++		w->depth++;
++		more = dir_each(d, rec, w->joliet, walk_one, w);
++		w->depth--;
++		return (more);
++	}
++	if ((rec[REC_FLAGS] & REC_FLAG_MULTI) != 0)
++		return (true);
++	memset(&f, 0, sizeof(f));
++	f.off = (uint64_t)le32dec(rec + REC_EXTENT) * CD_BLOCK;
++	f.size = le32dec(rec + REC_SIZE);
++	f.rec[0] = at;
++	f.nrecs = 1;
++	return (w->cb(d, rrname, &f, w->arg));
++}
++
++/* Every file in every tree, one with two names twice. */
++void
++isodisc_walk(struct isodisc *d, bool (*cb)(struct isodisc *, const char *,
++    const struct isofile *, void *), void *arg)
++{
++	struct walk w;
++	uint8_t root[34];
++
++	memset(&w, 0, sizeof(w));
++	w.cb = cb;
++	w.arg = arg;
++	for (w.joliet = 0; w.joliet < 2; w.joliet++) {
++		w.depth = 0;
++		w.dirs = 0;
++		if (tree_root(d, w.joliet, root, NULL) &&
++		    !dir_each(d, root, w.joliet, walk_one, &w))
++			break;
++	}
++}
++
++/*
++ * A new file in the root directory of the primary tree, if there is room
++ * for its record; name is upper case, of eight and three letters.  It gets
++ * no version, as FreeBSD's loader only finds a name that is all there is.
++ */
++bool
++isodisc_add(struct isodisc *d, const char *name, uint8_t *mem, uint64_t size)
++{
++	uint8_t root[34], sector[CD_BLOCK], rec[64];
++	struct isoregion *r;
++	uint64_t base;
++	uint32_t dirsize, len, off, used;
++
++	len = REC_NAME + strlen(name);
++	len += len & 1;
++	if (len > sizeof(rec) || size > UINT32_MAX ||
++	    !tree_root(d, 0, root, NULL))
++		return (false);
++	base = (uint64_t)le32dec(root + REC_EXTENT) * CD_BLOCK;
++	dirsize = le32dec(root + REC_SIZE);
++	for (off = 0; off < dirsize; off += CD_BLOCK) {
++		/* As changed: the last file added is there. */
++		if (isodisc_read(d, base + off, sector, sizeof(sector)) != 0)
++			return (false);
++		for (used = 0; used < CD_BLOCK && sector[used] != 0; )
++			used += sector[used];
++		if (used + len <= CD_BLOCK)
++			break;
++	}
++	if (off >= dirsize || (r = isodisc_region(d, size)) == NULL)
++		return (false);
++	r->mem = mem;
++	memset(rec, 0, sizeof(rec));
++	rec[REC_LEN] = len;
++	both32(rec + REC_EXTENT, r->off / CD_BLOCK);
++	both32(rec + REC_SIZE, size);
++	rec[28] = 1;				/* volume number 1 */
++	rec[31] = 1;
++	rec[REC_NAMELEN] = strlen(name);
++	memcpy(rec + REC_NAME, name, strlen(name));
++	return (isodisc_patch(d, base + off + used, rec, len));
++}
++
++void
++isodisc_free(struct isodisc *d)
++{
++	int i;
++
++	for (i = 0; i < d->npatches; i++)
++		free(d->patch[i].data);
++	for (i = 0; i < d->nregions; i++) {
++		isoboot_bigfree(d->region[i].mem);
++		isoboot_bigfree(d->region[i].tail);
++	}
++	free(d->map);
++	isoboot_bigfree(d->bouncemem);
++	memset(d, 0, sizeof(*d));
++}
+diff --git a/stand/efi/loader/isoboot_disc.h b/stand/efi/loader/isoboot_disc.h
+new file mode 100644
+index 0000000..77b2518
+--- /dev/null
++++ b/stand/efi/loader/isoboot_disc.h
+@@ -0,0 +1,122 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++
++#ifndef _ISOBOOT_DISC_H_
++#define	_ISOBOOT_DISC_H_
++
++#include <efi.h>
++#include "isoboot.h"
++
++#define	CD_BLOCK	2048
++
++/* Bytes that read differently from what the image has. */
++struct isopatch {
++	uint64_t	off;
++	uint32_t	len;
++	uint8_t		*data;
++};
++
++/*
++ * Something past the end of the image, for a file that is moved there: a
++ * piece of memory, or a piece of the image followed by a made tail.
++ */
++struct isoregion {
++	uint64_t	off;		/* on the disc */
++	uint64_t	len;
++	uint8_t		*mem;		/* all of it, or NULL */
++	uint64_t	src;		/* the image's initial RAM disk */
++	uint64_t	srclen;
++	uint8_t		*tail;		/* what follows it, once made */
++	bool		made;
++};
++
++/* A file in the image: where it is, and its directory records. */
++struct isofile {
++	uint64_t	off;
++	uint64_t	size;
++	uint64_t	rec[4];
++	int		nrecs;
++};
++
++#define	ISODISC_PATCHES	512
++#define	ISODISC_REGIONS	64
++
++struct isodisc {
++	/* The image, on its disk. */
++	EFI_BLOCK_IO	*raw;
++	struct isoboot_map *map;
++	size_t		maplen;
++	uint8_t		*bounce;	/* aligned, in bouncemem */
++	uint8_t		*bouncemem;
++
++	uint64_t	image;		/* its size, in whole blocks */
++	uint64_t	size;		/* with the regions */
++	bool		cd;
++	struct isopatch	patch[ISODISC_PATCHES];
++	int		npatches;
++	struct isoregion region[ISODISC_REGIONS];
++	int		nregions;
++};
++
++/* isoboot_disc.c */
++void	*isoboot_bigalloc(size_t);
++void	isoboot_bigfree(void *);
++int	isodisc_map(struct isodisc *, int fd, uint64_t size);
++int	isodisc_image(void *disc, uint64_t off, void *buf, size_t len);
++int	isodisc_read(struct isodisc *, uint64_t off, void *buf, size_t len);
++bool	isodisc_find(struct isodisc *, const char *path, struct isofile *);
++void	isodisc_walk(struct isodisc *, bool (*)(struct isodisc *,
++	    const char *name, const struct isofile *, void *), void *);
++bool	isodisc_patch(struct isodisc *, uint64_t off, const void *data,
++	    uint32_t len);
++struct isoregion *isodisc_region(struct isodisc *, uint64_t len);
++bool	isodisc_move(struct isodisc *, const struct isofile *,
++	    const struct isoregion *, uint64_t size);
++bool	isodisc_replace(struct isodisc *, const struct isofile *,
++	    uint8_t *mem, uint64_t size);
++bool	isodisc_add(struct isodisc *, const char *name, uint8_t *mem,
++	    uint64_t size);
++void	isodisc_free(struct isodisc *);
++
++/* isoboot_initrd.c */
++bool	isoboot_is_initrd(const uint8_t *head, size_t len);
++int	isoboot_initrd_tail(struct isodisc *, uint64_t off, uint64_t size,
++	    void *tail);
++int	isoboot_linux(struct isodisc *);
++uint8_t	*isoboot_gunzip(struct isodisc *, const struct isofile *,
++	    uint64_t *size);
++
++/* isoboot_bsd.c */
++enum isoboot_os {
++	ISOBOOT_OTHER,
++	ISOBOOT_READY,		/* will find its disc on the disk */
++	ISOBOOT_ALONE,		/* starts, but won't find it */
++};
++enum isoboot_os isoboot_bsd(struct isodisc *);
++
++#endif /* _ISOBOOT_DISC_H_ */
+diff --git a/stand/efi/loader/isoboot_freebsd.c b/stand/efi/loader/isoboot_freebsd.c
+new file mode 100644
+index 0000000..ced19c0
+--- /dev/null
++++ b/stand/efi/loader/isoboot_freebsd.c
+@@ -0,0 +1,284 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++
++/*
++ * NextBSD: the FreeBSD half of isoboot.  This is a kernel module, not part
++ * of the loader: loader.efi adds it to a FreeBSD image it starts from a file
++ * (isoboot_bsd.c), with the map of where the image is on the disk.
++ *
++ * It looks at every disk as it appears for the image's volume descriptor
++ * where the map has it, and gives the image as a read-only provider, nbiso.
++ * The disk's labels (iso9660/...) and partitions are found on that as they
++ * would be on the disc.  The image may be in any number of pieces.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/bio.h>
++#include <sys/kernel.h>
++#include <sys/linker.h>
++#include <sys/lock.h>
++#include <sys/malloc.h>
++#include <sys/module.h>
++#include <sys/mutex.h>
++#include <sys/sbuf.h>
++#include <geom/geom.h>
++
++#include "isoboot.h"
++
++#define	SECTOR	2048
++
++static const struct isoboot_map *nbiso_map;
++static bool nbiso_found;
++
++/* The piece that has a byte of the image: they are few, usually one. */
++static u_int
++nbiso_piece(off_t *off)
++{
++	u_int i;
++
++	for (i = 0; i < nbiso_map->nextents - 1; i++) {
++		if (*off < (off_t)nbiso_map->ext[i].len)
++			break;
++		*off -= nbiso_map->ext[i].len;
++	}
++	return (i);
++}
++
++static void
++nbiso_start(struct bio *bp)
++{
++	struct bio_queue_head queue;
++	struct g_consumer *cp;
++	struct bio *cbp;
++	off_t done, len, off;
++	u_int i;
++
++	switch (bp->bio_cmd) {
++	case BIO_READ:
++		break;
++	case BIO_GETATTR:
++	default:
++		g_io_deliver(bp, EOPNOTSUPP);
++		return;
++	}
++	cp = LIST_FIRST(&bp->bio_to->geom->consumer);
++	if (cp == NULL) {
++		g_io_deliver(bp, ENXIO);
++		return;
++	}
++
++	bioq_init(&queue);
++	off = bp->bio_offset;
++	i = nbiso_piece(&off);
++	for (done = 0; done < bp->bio_length; done += len, off = 0, i++) {
++		cbp = g_clone_bio(bp);
++		if (cbp == NULL) {
++			while ((cbp = bioq_takefirst(&queue)) != NULL)
++				g_destroy_bio(cbp);
++			g_io_deliver(bp, ENOMEM);
++			return;
++		}
++		len = MIN(bp->bio_length - done,
++		    (off_t)nbiso_map->ext[i].len - off);
++		/* A disk's sectors can be larger than what is left. */
++		cbp->bio_done = g_std_done;
++		cbp->bio_offset = nbiso_map->ext[i].off + off;
++		cbp->bio_length = len;
++		if ((bp->bio_flags & BIO_UNMAPPED) != 0) {
++			cbp->bio_ma_offset += done;
++			cbp->bio_ma += cbp->bio_ma_offset / PAGE_SIZE;
++			cbp->bio_ma_offset %= PAGE_SIZE;
++			cbp->bio_ma_n = round_page(cbp->bio_ma_offset +
++			    len) / PAGE_SIZE;
++		} else
++			cbp->bio_data += done;
++		cbp->bio_to = cp->provider;
++		bioq_insert_tail(&queue, cbp);
++	}
++	while ((cbp = bioq_takefirst(&queue)) != NULL)
++		g_io_request(cbp, cp);
++}
++
++static int
++nbiso_access(struct g_provider *pp, int dr, int dw, int de)
++{
++	struct g_consumer *cp = LIST_FIRST(&pp->geom->consumer);
++
++	if (pp->acw + dw > 0)
++		return (EROFS);
++	if (cp == NULL)
++		return (dr <= 0 && de <= 0 ? 0 : ENXIO);
++	/* Never exclusive: the file system the file is on may be mounted. */
++	return (g_access(cp, dr, 0, 0));
++}
++
++static void
++nbiso_orphan(struct g_consumer *cp)
++{
++	nbiso_found = false;
++	g_wither_geom(cp->geom, ENXIO);
++}
++
++/* Whether this provider has the image where the map says. */
++static bool
++nbiso_match(struct g_consumer *cp)
++{
++	struct g_provider *pp = cp->provider;
++	uint8_t *buf;
++	off_t from, len, off, skip;
++	size_t done;
++	u_int i;
++	bool same = true;
++
++	for (i = 0; i < nbiso_map->nextents; i++) {
++		if (nbiso_map->ext[i].off % pp->sectorsize != 0 ||
++		    nbiso_map->ext[i].len % pp->sectorsize != 0 ||
++		    nbiso_map->ext[i].off + nbiso_map->ext[i].len >
++		    pp->mediasize)
++			return (false);
++	}
++	off = ISOBOOT_PROBE_OFF;
++	i = nbiso_piece(&off);
++	for (done = 0; same && done < ISOBOOT_PROBE_LEN;
++	    done += len, off = 0, i++) {
++		if (i >= nbiso_map->nextents)
++			return (false);
++		len = MIN(ISOBOOT_PROBE_LEN - done, nbiso_map->ext[i].len -
++		    off);
++		from = nbiso_map->ext[i].off + off;
++		skip = from % pp->sectorsize;
++		buf = g_read_data(cp, from - skip,
++		    roundup(skip + len, pp->sectorsize), NULL);
++		if (buf == NULL)
++			return (false);
++		same = memcmp(buf + skip, nbiso_map->probe + done, len) == 0;
++		g_free(buf);
++	}
++	return (same);
++}
++
++static struct g_geom *
++nbiso_taste(struct g_class *mp, struct g_provider *pp, int flags __unused)
++{
++	struct g_consumer *cp;
++	struct g_geom *gp;
++	struct g_provider *newpp;
++	bool match = false;
++
++	g_topology_assert();
++	if (nbiso_map == NULL || nbiso_found || pp->geom->class == mp ||
++	    pp->sectorsize == 0 || pp->mediasize == 0)
++		return (NULL);
++	/* Not what is in the image itself, nor a memory disk. */
++	if (pp->geom->rank > 1)
++		return (NULL);
++
++	gp = g_new_geomf(mp, "nbiso");
++	cp = g_new_consumer(gp);
++	cp->flags |= G_CF_DIRECT_SEND | G_CF_DIRECT_RECEIVE;
++	if (g_attach(cp, pp) == 0) {
++		if (g_access(cp, 1, 0, 0) == 0) {
++			g_topology_unlock();
++			match = nbiso_match(cp);
++			g_topology_lock();
++			(void)g_access(cp, -1, 0, 0);
++		}
++		if (!match || nbiso_found)
++			g_detach(cp);
++	}
++	if (!match || nbiso_found) {
++		g_destroy_consumer(cp);
++		g_destroy_geom(gp);
++		return (NULL);
++	}
++
++	nbiso_found = true;
++	newpp = g_new_providerf(gp, "nbiso");
++	newpp->mediasize = rounddown(nbiso_map->size, SECTOR);
++	newpp->sectorsize = MAX(SECTOR, pp->sectorsize);
++	newpp->mediasize -= newpp->mediasize % newpp->sectorsize;
++	newpp->flags |= G_PF_DIRECT_SEND | G_PF_DIRECT_RECEIVE |
++	    (pp->flags & G_PF_ACCEPT_UNMAPPED);
++	g_error_provider(newpp, 0);
++	printf("nbiso: the disc is in %s, %ju MB in %ju piece%s\n", pp->name,
++	    (uintmax_t)(newpp->mediasize >> 20),
++	    (uintmax_t)nbiso_map->nextents,
++	    nbiso_map->nextents == 1 ? "" : "s");
++	return (gp);
++}
++
++static int
++nbiso_destroy(struct gctl_req *req __unused, struct g_class *mp __unused,
++    struct g_geom *gp __unused)
++{
++	return (EBUSY);
++}
++
++static void
++nbiso_init(struct g_class *mp __unused)
++{
++	const struct isoboot_map *m;
++	caddr_t mod;
++	size_t size;
++
++	mod = preload_search_by_type(ISOBOOT_MAP_TYPE);
++	if (mod == NULL)
++		return;
++	m = preload_fetch_addr(mod);
++	size = preload_fetch_size(mod);
++	if (m == NULL || size < sizeof(*m) || m->magic != ISOBOOT_MAGIC ||
++	    m->nextents == 0 || m->nextents > ISOBOOT_MAXEXTENTS)
++		return;
++	if (size < sizeof(*m) + m->nextents * sizeof(m->ext[0]))
++		return;
++	nbiso_map = m;		/* preloaded files stay */
++}
++
++static struct g_class nbiso_class = {
++	.name = "NBISO",
++	.version = G_VERSION,
++	.taste = nbiso_taste,
++	.init = nbiso_init,
++	.destroy_geom = nbiso_destroy,
++	.start = nbiso_start,
++	.access = nbiso_access,
++	.orphan = nbiso_orphan,
++};
++
++/*
++ * This says it is for any kernel, and the loader only adds it to those it is
++ * for: what it uses of the kernel is the same in FreeBSD 14 and 15, and in
++ * NextBSD 27, which has FreeBSD 15's kernel.
++ */
++static moduledata_t nbiso_mod = { "g_nbiso", g_modevent, &nbiso_class };
++MODULE_DEPEND(g_nbiso, kernel, 1, 1, INT_MAX);
++MODULE_METADATA(_md_g_nbiso, MDT_MODULE, &nbiso_mod, "g_nbiso");
++SYSINIT(g_nbisomodule, SI_SUB_DRIVERS, SI_ORDER_THIRD, module_register_init,
++    &nbiso_mod);
++MODULE_VERSION(g_nbiso, 0);
+diff --git a/stand/efi/loader/isoboot_initrd.c b/stand/efi/loader/isoboot_initrd.c
+new file mode 100644
+index 0000000..f76e9c1
+--- /dev/null
++++ b/stand/efi/loader/isoboot_initrd.c
+@@ -0,0 +1,733 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++
++/*
++ * NextBSD: isoboot's additions to a Linux initial RAM disk.
++ *
++ * Linux unpacks one cpio archive after another, compressed or not, each over
++ * what is there, so a system is prepared by adding an archive at the end:
++ * the helper (isoboot_linux.c) as /init, the image's own init under another
++ * name for the helper to put back, and where the image is on the disk.
++ * The image's init has to be copied out of its archive for that, as an
++ * archive can replace a file but not rename one.
++ */
++
++#include <sys/param.h>
++#include <sys/endian.h>
++#include <sys/stat.h>
++
++#include <stand.h>
++#include <bootstrap.h>
++
++#include <efi.h>
++#include <efilib.h>
++
++#include <zlib.h>
++#ifdef EFI_ZFS_BOOT
++#define	ZSTD_STATIC_LINKING_ONLY
++#include <zstd.h>
++#endif
++
++#include "isoboot_xz.h"
++#include "isoboot_disc.h"
++#if defined(__amd64__) || defined(__aarch64__)
++#include "isoboot_helper.h"	/* isoboot_helper[], isoboot_helper_len */
++#else
++static const unsigned char isoboot_helper[1];
++static const size_t isoboot_helper_len = 0;
++#endif
++
++#define	CHUNK		(256 * 1024)
++#define	CPIO_HDR	110
++#define	LZ4_BLOCK	(8 * 1024 * 1024)	/* the legacy frame's */
++
++enum { CPIO_NAME = 1024 };
++
++/* The archive being looked through for init, fed in pieces of any size. */
++struct cpio {
++	enum { C_START, C_HEADER, C_NAME, C_BODY, C_PAD } state;
++	uint64_t	pos;		/* in the archives, for alignment */
++	uint32_t	need;		/* of the state's bytes */
++	uint32_t	have;
++	uint32_t	mode;
++	uint32_t	size;
++	uint32_t	namesize;
++	bool		keep;
++	bool		found;
++	bool		bad;
++	char		hdr[CPIO_HDR + 1];
++	char		name[CPIO_NAME];
++	uint8_t		*body;
++	uint32_t	room;
++};
++
++struct source {
++	struct isodisc	*disc;
++	uint64_t	base;		/* of the file in the image */
++	uint64_t	size;
++	uint64_t	pos;		/* of buf */
++	size_t		len;
++	uint8_t		*buf;		/* CHUNK */
++	uint8_t		*out;		/* CHUNK, unpacked */
++};
++
++static uint32_t
++hex(const char *s)
++{
++	uint32_t v = 0;
++	int i, c;
++
++	for (i = 0; i < 8; i++) {
++		c = s[i];
++		v = v << 4 | (c >= '0' && c <= '9' ? c - '0' :
++		    ((c | 0x20) - 'a' + 10) & 0xf);
++	}
++	return (v);
++}
++
++/* Whether a name is /init's: "init", "./init" or "/init". */
++static bool
++is_init(const char *n)
++{
++	while (*n == '.' && n[1] == '/')
++		n += 2;
++	while (*n == '/')
++		n++;
++	return (strcmp(n, "init") == 0);
++}
++
++/* Returns how much was taken: all, unless an archive ended or is bad. */
++static size_t
++cpio_feed(struct cpio *c, const uint8_t *p, size_t len)
++{
++	size_t done = 0, n;
++
++	while (done < len && !c->found && !c->bad) {
++		switch (c->state) {
++		case C_START:		/* zeros, between archives */
++			if (p[done] == 0) {
++				done++;
++				c->pos++;
++				continue;
++			}
++			c->state = C_HEADER;
++			c->need = CPIO_HDR;
++			c->have = 0;
++			continue;
++		case C_HEADER:
++			n = MIN(len - done, c->need - c->have);
++			memcpy(c->hdr + c->have, p + done, n);
++			break;
++		case C_NAME:
++			n = MIN(len - done, c->need - c->have);
++			if (c->have < sizeof(c->name))
++				memcpy(c->name + c->have, p + done,
++				    MIN(n, sizeof(c->name) - c->have));
++			break;
++		case C_BODY:
++			n = MIN(len - done, c->need - c->have);
++			if (c->keep)
++				memcpy(c->body + c->have, p + done, n);
++			break;
++		case C_PAD:
++		default:
++			n = MIN(len - done, c->need - c->have);
++			break;
++		}
++		done += n;
++		c->pos += n;
++		c->have += n;
++		if (c->have < c->need)
++			continue;
++
++		c->have = 0;
++		switch (c->state) {
++		case C_HEADER:
++			if (memcmp(c->hdr, "070701", 6) != 0 &&
++			    memcmp(c->hdr, "070702", 6) != 0) {
++				c->bad = true;
++				break;
++			}
++			c->mode = hex(c->hdr + 14);
++			c->size = hex(c->hdr + 54);
++			c->namesize = hex(c->hdr + 94);
++			if (c->namesize == 0 || c->namesize > 65536) {
++				c->bad = true;
++				break;
++			}
++			c->state = C_NAME;
++			/* The name is padded with its header. */
++			c->need = roundup2(CPIO_HDR + c->namesize, 4) -
++			    CPIO_HDR;
++			break;
++		case C_NAME:
++			c->name[MIN(c->namesize, sizeof(c->name)) - 1] = '\0';
++			if (strcmp(c->name, "TRAILER!!!") == 0) {
++				c->state = C_START;
++				return (done);
++			}
++			c->keep = is_init(c->name) && c->size != 0 &&
++			    c->size <= c->room &&
++			    (S_ISREG(c->mode) || S_ISLNK(c->mode));
++			c->state = c->size != 0 ? C_BODY : C_HEADER;
++			c->need = c->size != 0 ? c->size : CPIO_HDR;
++			break;
++		case C_BODY:
++			if (c->keep) {
++				c->found = true;
++				break;
++			}
++			c->need = roundup2(c->size, 4) - c->size;
++			c->state = C_PAD;
++			if (c->need != 0)
++				break;
++			/* FALLTHROUGH */
++		case C_PAD:
++			c->state = C_HEADER;
++			c->need = CPIO_HDR;
++			break;
++		default:
++			break;
++		}
++	}
++	return (done);
++}
++
++/* Have the source's bytes at pos in the buffer; how many there are. */
++static size_t
++source_at(struct source *s, uint64_t pos, uint8_t **p)
++{
++	if (pos >= s->size)
++		return (0);
++	if (s->len == 0 || pos < s->pos || pos >= s->pos + s->len) {
++		s->pos = pos;
++		s->len = MIN(CHUNK, s->size - pos);
++		if (isodisc_image(s->disc, s->base + pos, s->buf, s->len) !=
++		    0) {
++			s->len = 0;
++			return (0);
++		}
++	}
++	*p = s->buf + (pos - s->pos);
++	return (s->pos + s->len - pos);
++}
++
++static int
++source_byte(struct source *s, uint64_t pos)
++{
++	uint8_t *p;
++
++	return (source_at(s, pos, &p) == 0 ? -1 : *p);
++}
++
++/* Bytes that may be over the end of the buffer; false at the file's end. */
++static bool
++source_copy(struct source *s, uint64_t pos, uint8_t *to, size_t len)
++{
++	uint8_t *p;
++	size_t n;
++
++	for (; len > 0; pos += n, to += n, len -= n) {
++		if ((n = MIN(source_at(s, pos, &p), len)) == 0)
++			return (false);
++		memcpy(to, p, n);
++	}
++	return (true);
++}
++
++/* Unpacked data goes through any number of archives. */
++static void
++feed_all(struct cpio *c, const uint8_t *p, size_t len)
++{
++	size_t n;
++
++	for (; len > 0 && !c->found && !c->bad; p += n, len -= n)
++		n = cpio_feed(c, p, len);
++}
++
++/*
++ * One unpacker for each format: from *pos, until init is found or the
++ * packed data ends, where *pos is left.  Returns false for damaged data.
++ */
++static bool
++unpack_gzip(struct source *s, uint64_t *pos, struct cpio *c)
++{
++	z_stream z;
++	uint8_t *p;
++	uint64_t at = *pos;
++	size_t n;
++	int b, flags, rc = Z_OK;
++
++	flags = source_byte(s, at + 3);
++	at += 10;
++	if (flags & 4) {				/* extra */
++		n = source_byte(s, at) & 0xff;
++		n |= (source_byte(s, at + 1) & 0xff) << 8;
++		at += 2 + n;
++	}
++	for (b = 8; b <= 16; b <<= 1) {			/* name, comment */
++		if ((flags & b) == 0)
++			continue;
++		while ((rc = source_byte(s, at++)) > 0)
++			;
++		if (rc < 0)
++			return (false);
++	}
++	if (flags & 2)					/* header check */
++		at += 2;
++
++	memset(&z, 0, sizeof(z));
++	if (inflateInit2(&z, -15) != Z_OK)
++		return (false);
++	rc = Z_OK;
++	while (rc == Z_OK && !c->found && !c->bad) {
++		if ((n = source_at(s, at, &p)) == 0)
++			break;
++		z.next_in = p;
++		z.avail_in = n;
++		do {
++			z.next_out = s->out;
++			z.avail_out = CHUNK;
++			rc = inflate(&z, Z_NO_FLUSH);
++			feed_all(c, s->out, CHUNK - z.avail_out);
++		} while (rc == Z_OK && !c->found && !c->bad &&
++		    (z.avail_in > 0 || z.avail_out == 0));
++		if (rc == Z_BUF_ERROR)
++			rc = Z_OK;
++		at += n - z.avail_in;
++	}
++	(void)inflateEnd(&z);
++	*pos = at + 8;					/* check, size */
++	return (c->found || rc == Z_STREAM_END);
++}
++
++static bool
++unpack_xz(struct source *s, uint64_t *pos, struct cpio *c)
++{
++	struct xz_dec *x;
++	struct xz_buf b;
++	uint8_t *p;
++	enum xz_ret rc = XZ_OK;
++	size_t n;
++
++	xz_crc32_init();
++	x = xz_dec_init(XZ_DYNALLOC, 1U << 28);
++	if (x == NULL)
++		return (false);
++	while ((rc == XZ_OK || rc == XZ_UNSUPPORTED_CHECK) && !c->found &&
++	    !c->bad) {
++		if ((n = source_at(s, *pos, &p)) == 0)
++			break;
++		b.in = p;
++		b.in_pos = 0;
++		b.in_size = n;
++		do {
++			b.out = s->out;
++			b.out_pos = 0;
++			b.out_size = CHUNK;
++			rc = xz_dec_run(x, &b);
++			feed_all(c, s->out, b.out_pos);
++		} while ((rc == XZ_OK || rc == XZ_UNSUPPORTED_CHECK) &&
++		    !c->found && !c->bad &&
++		    (b.in_pos < b.in_size || b.out_pos == b.out_size));
++		*pos += b.in_pos;
++	}
++	xz_dec_end(x);
++	return (c->found || rc == XZ_STREAM_END);
++}
++
++#ifdef EFI_ZFS_BOOT
++static void *
++big_zalloc(void *opaque __unused, size_t size)
++{
++	return (isoboot_bigalloc(size));
++}
++
++static void
++big_zfree(void *opaque __unused, void *p)
++{
++	isoboot_bigfree(p);
++}
++
++static bool
++unpack_zstd(struct source *s, uint64_t *pos, struct cpio *c)
++{
++	ZSTD_customMem mem = { big_zalloc, big_zfree, NULL };
++	ZSTD_DStream *z;
++	ZSTD_inBuffer in;
++	ZSTD_outBuffer out;
++	uint8_t *p;
++	size_t n, rc = 1;
++
++	if ((z = ZSTD_createDStream_advanced(mem)) == NULL)
++		return (false);
++	(void)ZSTD_initDStream(z);
++	while (rc != 0 && !ZSTD_isError(rc) && !c->found && !c->bad) {
++		if ((n = source_at(s, *pos, &p)) == 0)
++			break;
++		in.src = p;
++		in.size = n;
++		in.pos = 0;
++		do {
++			out.dst = s->out;
++			out.size = CHUNK;
++			out.pos = 0;
++			rc = ZSTD_decompressStream(z, &out, &in);
++			feed_all(c, s->out, out.pos);
++		} while (rc != 0 && !ZSTD_isError(rc) && !c->found &&
++		    !c->bad && (in.pos < in.size || out.pos == out.size));
++		*pos += in.pos;
++	}
++	(void)ZSTD_freeDStream(z);
++	return (c->found || rc == 0);
++}
++#endif
++
++/* An LZ4 block (the format is in lz4_Block_format.md); its size, or -1. */
++static ssize_t
++lz4_block(const uint8_t *in, size_t inlen, uint8_t *out, size_t room)
++{
++	const uint8_t *ip = in, *end = in + inlen;
++	uint8_t *op = out;
++	size_t dist, lit, match;
++	uint8_t token, b;
++
++	while (ip < end) {
++		token = *ip++;
++		lit = token >> 4;
++		if (lit == 15) {
++			do {
++				if (ip == end)
++					return (-1);
++				b = *ip++;
++				lit += b;
++			} while (b == 255);
++		}
++		if (lit > (size_t)(end - ip) ||
++		    lit > room - (size_t)(op - out))
++			return (-1);
++		memcpy(op, ip, lit);
++		op += lit;
++		ip += lit;
++		if (ip == end)
++			break;
++		if (end - ip < 2)
++			return (-1);
++		dist = le16dec(ip);
++		ip += 2;
++		match = token & 15;
++		if (match == 15) {
++			do {
++				if (ip == end)
++					return (-1);
++				b = *ip++;
++				match += b;
++			} while (b == 255);
++		}
++		match += 4;
++		if (dist == 0 || dist > (size_t)(op - out) ||
++		    match > room - (size_t)(op - out))
++			return (-1);
++		for (; match > 0; match--, op++)
++			*op = op[-(ssize_t)dist];
++	}
++	return (op - out);
++}
++
++/* The frame Linux takes: a magic number, then blocks with their sizes. */
++static bool
++unpack_lz4(struct source *s, uint64_t *pos, struct cpio *c)
++{
++	uint8_t *in, *out, h[4];
++	uint32_t len;
++	size_t inroom = LZ4_BLOCK + LZ4_BLOCK / 255 + 16;
++	ssize_t n;
++	bool ok = false;
++
++	in = isoboot_bigalloc(inroom);
++	out = isoboot_bigalloc(LZ4_BLOCK);
++	*pos += 4;
++	while (in != NULL && out != NULL && !c->found && !c->bad) {
++		ok = true;
++		if (!source_copy(s, *pos, h, 4))
++			break;
++		len = le32dec(h);
++		if (len == 0x184c2102) {		/* another frame */
++			*pos += 4;
++			continue;
++		}
++		if (len == 0 || len > inroom)
++			break;				/* what follows it */
++		ok = false;
++		if (!source_copy(s, *pos + 4, in, len) ||
++		    (n = lz4_block(in, len, out, LZ4_BLOCK)) < 0)
++			break;
++		*pos += 4 + len;
++		feed_all(c, out, n);
++		ok = true;
++	}
++	isoboot_bigfree(in);
++	isoboot_bigfree(out);
++	return (c->found || ok);
++}
++
++static const struct format {
++	const char	*magic;
++	size_t		len;
++	bool		(*unpack)(struct source *, uint64_t *, struct cpio *);
++} formats[] = {
++	{ "\x1f\x8b", 2, unpack_gzip },
++	{ "\xfd" "7zXZ", 6, unpack_xz },
++#ifdef EFI_ZFS_BOOT
++	{ "\x28\xb5\x2f\xfd", 4, unpack_zstd },
++#endif
++	{ "\x02\x21\x4c\x18", 4, unpack_lz4 },
++};
++
++/* Whether a file that starts like this can be prepared. */
++bool
++isoboot_is_initrd(const uint8_t *head, size_t len)
++{
++	size_t i;
++
++	if (len >= 6 && (memcmp(head, "070701", 6) == 0 ||
++	    memcmp(head, "070702", 6) == 0))
++		return (true);
++	for (i = 0; i < nitems(formats); i++)
++		if (len >= formats[i].len &&
++		    memcmp(head, formats[i].magic, formats[i].len) == 0)
++			return (true);
++	return (false);
++}
++
++/* Copy the first init there is into c->body. */
++static bool
++find_init(struct source *s, struct cpio *c)
++{
++	uint8_t *p, head[6];
++	uint64_t pos = 0;
++	size_t i, n;
++
++	while (pos < s->size && !c->found) {
++		if ((n = source_at(s, pos, &p)) == 0)
++			return (false);
++		if (*p == 0) {
++			pos++;
++			continue;
++		}
++		memset(head, 0, sizeof(head));
++		(void)source_copy(s, pos, head,
++		    MIN(sizeof(head), s->size - pos));
++		c->state = C_START;
++		c->bad = false;
++		if (memcmp(head, "07070", 5) == 0) {
++			/* As it is, to the end of this one archive. */
++			do {
++				if ((n = source_at(s, pos, &p)) == 0)
++					return (false);
++				pos += cpio_feed(c, p, n);
++			} while (!c->found && !c->bad && c->state != C_START);
++			if (c->bad)
++				return (false);
++			continue;
++		}
++		for (i = 0; i < nitems(formats); i++)
++			if (memcmp(head, formats[i].magic, formats[i].len) ==
++			    0)
++				break;
++		if (i == nitems(formats) || !formats[i].unpack(s, &pos, c))
++			return (false);
++	}
++	return (c->found);
++}
++
++static uint8_t *
++cpio_add(uint8_t *p, const char *name, uint32_t mode, const void *body,
++    uint32_t len)
++{
++	static uint32_t ino = 0x4e420000;
++	size_t namesize = strlen(name) + 1;
++
++	p += sprintf((char *)p, "070701%08X%08X%08X%08X%08X%08X%08X%08X%08X"
++	    "%08X%08X%08X%08X", ino++, mode, 0, 0, 1, 0, len, 0, 0, 0, 0,
++	    (uint32_t)namesize, 0);
++	memcpy(p, name, namesize);
++	p += roundup2(CPIO_HDR + namesize, 4) - CPIO_HDR;
++	if (len != 0)
++		memcpy(p, body, len);
++	return (p + roundup2(len, 4));
++}
++
++/*
++ * Make what follows an initial RAM disk of size bytes: ISOBOOT_TAIL bytes,
++ * zeros when it can't be prepared.
++ */
++int
++isoboot_initrd_tail(struct isodisc *d, uint64_t off, uint64_t size,
++    void *tail)
++{
++	struct source s;
++	struct cpio *c;
++	uint8_t *p;
++	int rc = ENOENT;
++
++	memset(tail, 0, ISOBOOT_TAIL);
++	if (isoboot_helper_len == 0)
++		return (rc);
++	memset(&s, 0, sizeof(s));
++	s.disc = d;
++	s.base = off;
++	s.size = size;
++	s.buf = malloc(CHUNK);
++	s.out = malloc(CHUNK);
++	c = calloc(1, sizeof(*c));
++	if (c != NULL) {
++		c->room = ISOBOOT_TAIL - d->maplen - isoboot_helper_len - 4096;
++		c->body = isoboot_bigalloc(c->room);
++	}
++	if (s.buf == NULL || s.out == NULL || c == NULL || c->body == NULL)
++		rc = ENOMEM;
++	else if (find_init(&s, c)) {
++		p = tail;
++		p = cpio_add(p, ISOBOOT_ORIG, c->mode, c->body, c->size);
++		p = cpio_add(p, ISOBOOT_MAP, S_IFREG | 0400, d->map,
++		    d->maplen);
++		p = cpio_add(p, ISOBOOT_INIT, S_IFREG | 0755, isoboot_helper,
++		    isoboot_helper_len);
++		(void)cpio_add(p, "TRAILER!!!", 0, NULL, 0);
++		rc = 0;
++	}
++	if (c != NULL)
++		isoboot_bigfree(c->body);
++	free(c);
++	free(s.buf);
++	free(s.out);
++	return (rc);
++}
++
++/* Whether a file is a Linux initial RAM disk, going by its name first. */
++static bool
++linux_one(struct isodisc *d, const char *name, const struct isofile *f,
++    void *arg)
++{
++	static const char *const names[] = { "initr", "initfs", "minirt",
++	    "rootfs", "corepure64", "core.gz" };
++	struct isoregion *r;
++	uint8_t head[8];
++	char low[256];
++	size_t i;
++	int *count = arg, j;
++
++	if (f->size < 64 * 1024)
++		return (true);
++	for (i = 0; name[i] != '\0' && i < sizeof(low) - 1; i++)
++		low[i] = tolower(name[i]);
++	low[i] = '\0';
++	for (i = 0; i < nitems(names); i++)
++		if (strstr(low, names[i]) != NULL)
++			break;
++	if (i == nitems(names) ||
++	    isodisc_image(d, f->off, head, sizeof(head)) != 0 ||
++	    !isoboot_is_initrd(head, sizeof(head)))
++		return (true);
++
++	/* It has a name in each tree, and can have more. */
++	for (j = 0; j < d->nregions; j++) {
++		r = &d->region[j];
++		if (r->mem == NULL && r->src == f->off &&
++		    r->srclen == f->size)
++			break;
++	}
++	if (j == d->nregions) {
++		r = isodisc_region(d, roundup2(f->size, CD_BLOCK) +
++		    ISOBOOT_TAIL);
++		if (r == NULL)
++			return (false);
++		r->src = f->off;
++		r->srclen = f->size;
++	}
++	if (!isodisc_move(d, f, r, r->len))
++		return (false);
++	(*count)++;
++	return (true);
++}
++
++/* Prepare every initial RAM disk there is; each is made when it is read. */
++int
++isoboot_linux(struct isodisc *d)
++{
++	int count = 0;
++
++	isodisc_walk(d, linux_one, &count);
++	return (count);
++}
++
++/* A gzip file from the image, unpacked, in memory of its own. */
++uint8_t *
++isoboot_gunzip(struct isodisc *d, const struct isofile *f, uint64_t *size)
++{
++	uint8_t end[4], *in, *out = NULL;
++	z_stream z;
++	uint64_t at = 0;
++	size_t n;
++	int rc;
++
++	if (f->size < 18 || isodisc_image(d, f->off + f->size - 4, end,
++	    sizeof(end)) != 0)
++		return (NULL);
++	*size = le32dec(end);
++	if (*size == 0 || *size > 512 * 1024 * 1024 ||
++	    (in = malloc(CHUNK)) == NULL)
++		return (NULL);
++	memset(&z, 0, sizeof(z));
++	out = isoboot_bigalloc(roundup2(*size, CD_BLOCK));
++	if (out == NULL || inflateInit2(&z, 15 + 16) != Z_OK) {
++		free(in);
++		isoboot_bigfree(out);
++		return (NULL);
++	}
++	z.next_out = out;
++	z.avail_out = *size;
++	for (rc = Z_OK; rc == Z_OK && at < f->size; at += n) {
++		n = MIN(CHUNK, f->size - at);
++		if (isodisc_image(d, f->off + at, in, n) != 0)
++			break;
++		z.next_in = in;
++		z.avail_in = n;
++		rc = inflate(&z, Z_NO_FLUSH);
++	}
++	n = z.total_out;
++	(void)inflateEnd(&z);
++	free(in);
++	if (rc != Z_STREAM_END || n != *size) {
++		isoboot_bigfree(out);
++		return (NULL);
++	}
++	memset(out + *size, 0, roundup2(*size, CD_BLOCK) - *size);
++	return (out);
++}
+diff --git a/stand/efi/loader/isoboot_linux.c b/stand/efi/loader/isoboot_linux.c
+new file mode 100644
+index 0000000..fe69020
+--- /dev/null
++++ b/stand/efi/loader/isoboot_linux.c
+@@ -0,0 +1,715 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++
++/*
++ * NextBSD: the Linux half of isoboot.  This is a Linux program, not part of
++ * the loader: loader.efi adds it as /init to the initial RAM file system of
++ * a Linux image it starts from a file (isoboot_initrd.c).
++ *
++ * As process 1 it leaves a child behind, puts the image's own /init back and
++ * becomes it.  The child waits for the disk with the image to appear and
++ * makes the image's sectors a block device of their own, so the system finds
++ * its disc as it would on a USB stick the image had been written to:
++ *
++ * - in one piece, as a partition (BLKPG, in every kernel, no module needed)
++ *   in place of the one the file is in.  Only the kernel's idea of the
++ *   partitions changes, nothing on the disk;
++ * - in several, as a device-mapper linear device, which needs dm-mod.
++ *
++ * It has no library and no headers but the loader's own: the system calls
++ * and structures are Linux's stable user interface.
++ */
++
++#include "isoboot.h"
++
++typedef unsigned char u8;
++typedef unsigned int u32;
++typedef unsigned long long u64;
++typedef unsigned long ulong;
++
++#define	NULL		((void *)0)
++#define	AT_FDCWD	(-100)
++#define	O_RDONLY	0
++#define	O_WRONLY	1
++#define	O_RDWR		2
++#define	O_CLOEXEC	02000000
++#define	SIGCHLD		17
++#define	CLONE_NEWNS	0x00020000
++#define	EBUSY		16
++#define	EEXIST		17
++
++#if defined(__x86_64__)
++enum {
++	SYS_read = 0, SYS_write = 1, SYS_close = 3, SYS_ioctl = 16,
++	SYS_pread64 = 17, SYS_nanosleep = 35, SYS_clone = 56, SYS_execve = 59,
++	SYS_exit = 60, SYS_wait4 = 61, SYS_setsid = 112, SYS_mount = 165,
++	SYS_getdents64 = 217, SYS_openat = 257, SYS_mkdirat = 258,
++	SYS_unlinkat = 263, SYS_renameat = 264, SYS_unshare = 272,
++};
++
++static long
++sys(long n, long a, long b, long c, long d, long e)
++{
++	register long r10 __asm__("r10") = d;
++	register long r8 __asm__("r8") = e;
++	long ret;
++
++	__asm__ volatile("syscall" : "=a" (ret) : "a" (n), "D" (a), "S" (b),
++	    "d" (c), "r" (r10), "r" (r8) : "rcx", "r11", "memory");
++	return (ret);
++}
++
++__asm__(".globl _start\n_start:\n"
++    "	xor %ebp, %ebp\n"
++    "	mov %rsp, %rdi\n"
++    "	and $-16, %rsp\n"
++    "	call start\n");
++#elif defined(__aarch64__)
++enum {
++	SYS_read = 63, SYS_write = 64, SYS_close = 57, SYS_ioctl = 29,
++	SYS_pread64 = 67, SYS_nanosleep = 101, SYS_clone = 220,
++	SYS_execve = 221, SYS_exit = 93, SYS_wait4 = 260, SYS_setsid = 157,
++	SYS_mount = 40, SYS_getdents64 = 61, SYS_openat = 56,
++	SYS_mkdirat = 34, SYS_unlinkat = 35, SYS_renameat = 38,
++	SYS_unshare = 97,
++};
++
++static long
++sys(long n, long a, long b, long c, long d, long e)
++{
++	register long x8 __asm__("x8") = n;
++	register long x0 __asm__("x0") = a;
++	register long x1 __asm__("x1") = b;
++	register long x2 __asm__("x2") = c;
++	register long x3 __asm__("x3") = d;
++	register long x4 __asm__("x4") = e;
++
++	__asm__ volatile("svc 0" : "+r" (x0) : "r" (x8), "r" (x1), "r" (x2),
++	    "r" (x3), "r" (x4) : "memory");
++	return (x0);
++}
++
++__asm__(".globl _start\n_start:\n"
++    "	mov x29, xzr\n"
++    "	mov x0, sp\n"
++    "	bl start\n");
++#else
++#error "no Linux system calls for this architecture"
++#endif
++
++/* linux/blkpg.h */
++#define	BLKROSET		0x125d
++#define	BLKPG			0x1269
++#define	BLKPG_ADD_PARTITION	1
++#define	BLKPG_DEL_PARTITION	2
++struct blkpg_partition {
++	long long	start;
++	long long	length;
++	int		pno;
++	char		devname[64];
++	char		volname[64];
++};
++struct blkpg_ioctl_arg {
++	int		op;
++	int		flags;
++	int		datalen;
++	void		*data;
++};
++
++/* linux/dm-ioctl.h */
++struct dm_ioctl {
++	u32		version[3];
++	u32		data_size;
++	u32		data_start;
++	u32		target_count;
++	int		open_count;
++	u32		flags;
++	u32		event_nr;
++	u32		padding;
++	u64		dev;
++	char		name[128];
++	char		uuid[129];
++	char		data[7];
++};
++struct dm_target_spec {
++	u64		sector_start;
++	u64		length;
++	int		status;
++	u32		next;
++	char		target_type[16];
++};
++#define	DM_IOWR(nr) \
++    ((3UL << 30) | (sizeof(struct dm_ioctl) << 16) | (0xfdUL << 8) | (nr))
++#define	DM_DEV_CREATE		DM_IOWR(3)
++#define	DM_DEV_REMOVE		DM_IOWR(4)
++#define	DM_DEV_SUSPEND		DM_IOWR(6)
++#define	DM_TABLE_LOAD		DM_IOWR(9)
++#define	DM_READONLY_FLAG	(1 << 0)
++/* libdevmapper's flag for the event udev's rules act on. */
++#define	DM_UDEV_PRIMARY		(0x0040U << 16)
++#define	DM_LINE			64
++
++struct dirent64 {
++	u64		ino;
++	long long	off;
++	unsigned short	reclen;
++	u8		type;
++	char		name[];
++};
++
++struct part {
++	int		pno;
++	u64		start;		/* sectors of 512 */
++	u64		size;
++};
++#define	MAXPARTS	128
++
++static union {
++	struct isoboot_map	m;
++	u8			room[sizeof(struct isoboot_map) +
++				    ISOBOOT_MAXEXTENTS *
++				    sizeof(struct isoboot_extent)];
++} map;
++static union {
++	struct dm_ioctl		h;
++	u8			room[sizeof(struct dm_ioctl) +
++				    ISOBOOT_MAXEXTENTS *
++				    (sizeof(struct dm_target_spec) + DM_LINE)];
++} dm;
++static u8 probe[ISOBOOT_PROBE_LEN] __attribute__((__aligned__(4096)));
++static struct part parts[MAXPARTS];
++
++/* The compiler may call these. */
++void *
++memset(void *p, int c, ulong n)
++{
++	volatile u8 *d = p;
++
++	while (n-- > 0)
++		*d++ = c;
++	return (p);
++}
++
++void *
++memcpy(void *p, const void *q, ulong n)
++{
++	volatile u8 *d = p;
++	const u8 *s = q;
++
++	while (n-- > 0)
++		*d++ = *s++;
++	return (p);
++}
++
++static ulong
++len(const char *s)
++{
++	ulong n = 0;
++
++	while (s[n] != '\0')
++		n++;
++	return (n);
++}
++
++static int
++starts(const char *s, const char *with)
++{
++	while (*with != '\0')
++		if (*s++ != *with++)
++			return (0);
++	return (1);
++}
++
++/* Add a string, or a number, to the end at p; returns the new end. */
++static char *
++put(char *p, const char *s)
++{
++	while (*s != '\0')
++		*p++ = *s++;
++	*p = '\0';
++	return (p);
++}
++
++static char *
++putn(char *p, u64 v)
++{
++	char b[24];
++	int i = sizeof(b) - 1;
++
++	b[i] = '\0';
++	do {
++		b[--i] = '0' + v % 10;
++		v /= 10;
++	} while (v != 0);
++	return (put(p, b + i));
++}
++
++static int
++openat(const char *path, int flags)
++{
++	return (sys(SYS_openat, AT_FDCWD, (long)path, flags | O_CLOEXEC, 0,
++	    0));
++}
++
++static void
++closefd(int fd)
++{
++	(void)sys(SYS_close, fd, 0, 0, 0, 0);
++}
++
++static void
++msleep(long ms)
++{
++	long ts[2] = { ms / 1000, ms % 1000 * 1000000 };
++
++	(void)sys(SYS_nanosleep, (long)ts, 0, 0, 0, 0);
++}
++
++/* A line in the kernel's log. */
++static void
++say(const char *a, const char *b, long err)
++{
++	char line[256], *p;
++	int fd;
++
++	if (len(a) + len(b) > 200 || (fd = openat("/dev/kmsg", O_WRONLY)) < 0)
++		return;
++	p = put(put(put(line, "nbiso: "), a), b);
++	if (err < 0)
++		p = putn(put(p, ": error "), -err);
++	p = put(p, "\n");
++	(void)sys(SYS_write, fd, (long)line, p - line, 0, 0);
++	closefd(fd);
++}
++
++/* A number from a file in /sys, or ~0. */
++static u64
++number(const char *dir, const char *disk, const char *part, const char *file)
++{
++	char path[512], buf[32], *p;
++	u64 v = 0;
++	long i, n;
++	int fd;
++
++	p = put(put(put(path, dir), disk), "/");
++	if (part != NULL)
++		p = put(put(p, part), "/");
++	put(p, file);
++	if ((fd = openat(path, O_RDONLY)) < 0)
++		return (~0ULL);
++	n = sys(SYS_read, fd, (long)buf, sizeof(buf), 0, 0);
++	closefd(fd);
++	if (n <= 0 || buf[0] < '0' || buf[0] > '9')
++		return (~0ULL);
++	for (i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++)
++		v = v * 10 + (buf[i] - '0');
++	return (v);
++}
++
++/*
++ * Whether this disk has the image: its first volume descriptor, where the
++ * map has it.
++ */
++static int
++has_image(int fd)
++{
++	u64 at = ISOBOOT_PROBE_OFF, done, n;
++	u64 i;
++	long r;
++
++	done = 0;
++	for (i = 0; i < map.m.nextents && done < sizeof(probe); i++) {
++		if (at >= map.m.ext[i].len) {
++			at -= map.m.ext[i].len;
++			continue;
++		}
++		n = map.m.ext[i].len - at;
++		if (n > sizeof(probe) - done)
++			n = sizeof(probe) - done;
++		r = sys(SYS_pread64, fd, (long)(probe + done), n,
++		    map.m.ext[i].off + at, 0);
++		if (r != (long)n)
++			return (0);
++		done += n;
++		at = 0;
++	}
++	if (done != sizeof(probe))
++		return (0);
++	for (i = 0; i < sizeof(probe); i++)
++		if (probe[i] != map.m.probe[i])
++			return (0);
++	return (1);
++}
++
++/* Call back with each name in a directory, until one returns not 0. */
++static int
++each(const char *dir, int (*cb)(const char *, void *), void *arg)
++{
++	static char bufs[2][8192] __attribute__((__aligned__(8)));
++	static int depth;
++	struct dirent64 *d;
++	long n, i;
++	int fd, rc = 0;
++	char *buf;
++
++	if (depth >= 2 || (fd = openat(dir, O_RDONLY)) < 0)
++		return (0);
++	buf = bufs[depth++];
++	while (rc == 0 && (n = sys(SYS_getdents64, fd, (long)buf,
++	    sizeof(bufs[0]), 0, 0)) > 0) {
++		for (i = 0; rc == 0 && i < n; i += d->reclen) {
++			d = (struct dirent64 *)(void *)(buf + i);
++			if (d->name[0] != '.' && len(d->name) < 64)
++				rc = cb(d->name, arg);
++		}
++	}
++	depth--;
++	closefd(fd);
++	return (rc);
++}
++
++struct partarg {
++	const char	*disk;
++	int		n;
++};
++
++static int
++one_part(const char *name, void *arg)
++{
++	struct partarg *a = arg;
++	u64 pno;
++
++	if (!starts(name, a->disk) || a->n == MAXPARTS)
++		return (0);
++	pno = number("/sys/block/", a->disk, name, "partition");
++	if (pno == ~0ULL)
++		return (0);
++	parts[a->n].pno = pno;
++	parts[a->n].start = number("/sys/block/", a->disk, name, "start");
++	parts[a->n].size = number("/sys/block/", a->disk, name, "size");
++	a->n++;
++	return (0);
++}
++
++static long
++blkpg(int fd, int op, int pno, u64 start, u64 length)
++{
++	struct blkpg_partition p;
++	struct blkpg_ioctl_arg a;
++
++	memset(&p, 0, sizeof(p));
++	memset(&a, 0, sizeof(a));
++	p.start = start;
++	p.length = length;
++	p.pno = pno;
++	a.op = op;
++	a.datalen = sizeof(p);
++	a.data = &p;
++	return (sys(SYS_ioctl, fd, BLKPG, (long)&a, 0, 0));
++}
++
++/*
++ * The image as a partition, with the number of the one it is in.  That one
++ * can be in use for a moment: udev and the system itself look into every
++ * partition as it appears.
++ */
++static long
++attach_partition(int fd, const char *disk)
++{
++	struct partarg a;
++	char path[512], *p;
++	u64 start = map.m.ext[0].off / 512, size = map.m.size / 512;
++	long rc;
++	int i, last, pno, ro = 1, tries;
++
++	for (tries = 0; tries < 300; tries++, msleep(100)) {
++		put(put(path, "/sys/block/"), disk);
++		a.disk = disk;
++		a.n = 0;
++		(void)each(path, one_part, &a);
++		pno = last = 0;
++		rc = 0;
++		for (i = 0; i < a.n && rc == 0; i++) {
++			if (parts[i].pno > last)
++				last = parts[i].pno;
++			if (parts[i].start >= start + size ||
++			    parts[i].start + parts[i].size <= start)
++				continue;
++			/* Not this one twice, should it be the image's. */
++			if (parts[i].start == start && parts[i].size == size)
++				return (0);
++			pno = parts[i].pno;
++			rc = blkpg(fd, BLKPG_DEL_PARTITION, pno, 0, 0);
++		}
++		if (rc == 0)
++			rc = blkpg(fd, BLKPG_ADD_PARTITION,
++			    pno != 0 ? pno : last + 1, start * 512,
++			    size * 512);
++		if (rc != -EBUSY)
++			break;
++	}
++	if (rc < 0)
++		return (rc);
++
++	/* Read only, as a disc is; its device takes a moment to appear. */
++	p = put(put(path, "/dev/"), disk);
++	if (p[-1] >= '0' && p[-1] <= '9')
++		p = put(p, "p");
++	putn(p, pno != 0 ? pno : last + 1);
++	for (tries = 0; tries < 50; tries++, msleep(20)) {
++		if ((fd = openat(path, O_RDONLY)) >= 0) {
++			(void)sys(SYS_ioctl, fd, BLKROSET, (long)&ro, 0, 0);
++			closefd(fd);
++			break;
++		}
++	}
++	say("the disc is ", path, 0);
++	return (0);
++}
++
++static void
++modprobe(const char *module, char **envp)
++{
++	static const char *const at[] = { "/sbin/modprobe",
++	    "/usr/sbin/modprobe", "/bin/modprobe", "/usr/bin/modprobe",
++	    "/bin/busybox" };
++	const char *argv[5];
++	long pid;
++	ulong i;
++	int fd, n;
++
++	pid = sys(SYS_clone, SIGCHLD, 0, 0, 0, 0);
++	if (pid > 0)
++		(void)sys(SYS_wait4, pid, 0, 0, 0, 0);
++	if (pid != 0)
++		return;
++	/* Quietly: it is tried until the module is there. */
++	if ((fd = openat("/dev/null", O_RDWR)) >= 0) {
++		for (n = 0; n < 3; n++) {
++			closefd(n);
++			(void)sys(SYS_openat, AT_FDCWD, (long)"/dev/null",
++			    O_RDWR, 0, 0);
++		}
++	}
++	for (i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
++		n = 0;
++		argv[n++] = at[i];
++		if (i == sizeof(at) / sizeof(at[0]) - 1)
++			argv[n++] = "modprobe";
++		argv[n++] = module;
++		argv[n] = NULL;
++		(void)sys(SYS_execve, (long)at[i], (long)argv, (long)envp, 0,
++		    0);
++	}
++	(void)sys(SYS_exit, 127, 0, 0, 0, 0);
++}
++
++static void
++dm_header(u32 size, u32 flags)
++{
++	memset(&dm.h, 0, sizeof(dm.h));
++	dm.h.version[0] = 4;
++	dm.h.data_size = size;
++	dm.h.data_start = sizeof(dm.h);
++	dm.h.flags = flags;
++	put(dm.h.name, "nbiso");
++	put(dm.h.uuid, "NBISO-disc");
++}
++
++static long
++attach_mapper(u64 dev, char **envp)
++{
++	struct dm_target_spec *t;
++	u64 at = 0, i;
++	u32 off;
++	long rc;
++	int fd, tries;
++	char *p;
++
++	for (tries = 0; ; tries++) {
++		if ((fd = openat("/dev/mapper/control", O_RDWR)) >= 0)
++			break;
++		if (tries == 100)
++			return (fd);
++		modprobe("dm-mod", envp);
++		msleep(200);
++	}
++	dm_header(sizeof(dm.h), DM_READONLY_FLAG);
++	rc = sys(SYS_ioctl, fd, DM_DEV_CREATE, (long)&dm.h, 0, 0);
++	if (rc < 0)
++		goto out;
++	off = sizeof(dm.h);
++	for (i = 0; i < map.m.nextents; i++) {
++		t = (struct dm_target_spec *)(void *)(dm.room + off);
++		memset(t, 0, sizeof(*t) + DM_LINE);
++		t->sector_start = at / 512;
++		/* The last is rounded up to a whole sector. */
++		t->length = (map.m.ext[i].len + 511) / 512;
++		t->next = sizeof(*t) + DM_LINE;
++		put(t->target_type, "linear");
++		p = putn((char *)(t + 1), dev >> 32);
++		p = put(putn(put(p, ":"), (u32)dev), " ");
++		putn(p, map.m.ext[i].off / 512);
++		at += t->length * 512;
++		off += t->next;
++	}
++	dm_header(off, DM_READONLY_FLAG);
++	dm.h.target_count = map.m.nextents;
++	rc = sys(SYS_ioctl, fd, DM_TABLE_LOAD, (long)&dm.h, 0, 0);
++	if (rc >= 0) {
++		dm_header(sizeof(dm.h), 0);
++		dm.h.event_nr = DM_UDEV_PRIMARY;
++		rc = sys(SYS_ioctl, fd, DM_DEV_SUSPEND, (long)&dm.h, 0, 0);
++	}
++	if (rc < 0) {
++		dm_header(sizeof(dm.h), 0);
++		(void)sys(SYS_ioctl, fd, DM_DEV_REMOVE, (long)&dm.h, 0, 0);
++	} else
++		say("the disc is a device-mapper device, nbiso", "", 0);
++out:
++	closefd(fd);
++	return (rc);
++}
++
++/* The disk's number, "8:16", as major << 32 | minor. */
++static u64
++devno(const char *disk)
++{
++	char path[256], buf[32];
++	u64 v[2] = { 0, 0 };
++	long i, n;
++	int fd, part = 0;
++
++	put(put(put(path, "/sys/block/"), disk), "/dev");
++	if ((fd = openat(path, O_RDONLY)) < 0)
++		return (0);
++	n = sys(SYS_read, fd, (long)buf, sizeof(buf), 0, 0);
++	closefd(fd);
++	for (i = 0; i < n; i++) {
++		if (buf[i] == ':')
++			part = 1;
++		else if (buf[i] >= '0' && buf[i] <= '9')
++			v[part] = v[part] * 10 + (buf[i] - '0');
++	}
++	return (v[0] << 32 | v[1]);
++}
++
++static int
++one_disk(const char *name, void *arg)
++{
++	char path[256], *p;
++	long rc;
++	int fd;
++
++	if (starts(name, "loop") || starts(name, "ram") ||
++	    starts(name, "zram") || starts(name, "dm-") ||
++	    starts(name, "sr") || starts(name, "fd"))
++		return (0);
++	put(put(path, "/dev/"), name);
++	for (p = path; *p != '\0'; p++)
++		if (*p == '!')
++			*p = '/';
++	if ((fd = openat(path, O_RDONLY)) < 0)
++		return (0);
++	if (!has_image(fd)) {
++		closefd(fd);
++		return (0);
++	}
++	say("found the image on ", name, 0);
++	rc = -1;
++	if (map.m.nextents == 1)
++		rc = attach_partition(fd, name);
++	closefd(fd);
++	if (rc < 0)
++		rc = attach_mapper(devno(name), arg);
++	if (rc < 0)
++		say("can't make the disc's device from ", name, rc);
++	return (1);
++}
++
++static void
++child(char **envp)
++{
++	int tries;
++
++	(void)sys(SYS_setsid, 0, 0, 0, 0, 0);
++	/* Mounts of its own, which the image's init never sees. */
++	if (sys(SYS_unshare, CLONE_NEWNS, 0, 0, 0, 0) < 0)
++		return;
++	(void)sys(SYS_mount, (long)"proc", (long)"/proc", (long)"proc", 0, 0);
++	(void)sys(SYS_mount, (long)"sysfs", (long)"/sys", (long)"sysfs", 0,
++	    0);
++	(void)sys(SYS_mount, (long)"devtmpfs", (long)"/dev",
++	    (long)"devtmpfs", 0, 0);
++	say("looking for the image's disk", "", 0);
++	/* Ten minutes: its driver may wait for someone's answer. */
++	for (tries = 0; tries < 6000; tries++) {
++		if (each("/sys/block", one_disk, envp) != 0)
++			return;
++		msleep(100);
++	}
++	say("the image's disk didn't appear", "", 0);
++}
++
++__attribute__((__used__)) void
++start(long *sp)
++{
++	long argc = sp[0], n;
++	char **argv = (char **)(sp + 1);
++	char **envp = argv + argc + 1;
++	long pid;
++	ulong got = 0;
++	int fd;
++
++	if ((fd = openat("/" ISOBOOT_MAP, O_RDONLY)) >= 0) {
++		while (got < sizeof(map) && (n = sys(SYS_read, fd,
++		    (long)(map.room + got), sizeof(map) - got, 0, 0)) > 0)
++			got += n;
++		closefd(fd);
++	}
++	(void)sys(SYS_unlinkat, AT_FDCWD, (long)("/" ISOBOOT_MAP), 0, 0, 0);
++	(void)sys(SYS_renameat, AT_FDCWD, (long)("/" ISOBOOT_ORIG), AT_FDCWD,
++	    (long)("/" ISOBOOT_INIT), 0);
++	(void)sys(SYS_mkdirat, AT_FDCWD, (long)"/proc", 0755, 0, 0);
++	(void)sys(SYS_mkdirat, AT_FDCWD, (long)"/sys", 0755, 0, 0);
++	(void)sys(SYS_mkdirat, AT_FDCWD, (long)"/dev", 0755, 0, 0);
++	if (got >= sizeof(struct isoboot_map) &&
++	    map.m.magic == ISOBOOT_MAGIC && map.m.nextents > 0 &&
++	    map.m.nextents <= ISOBOOT_MAXEXTENTS) {
++		pid = sys(SYS_clone, SIGCHLD, 0, 0, 0, 0);
++		if (pid == 0) {
++			child(envp);
++			(void)sys(SYS_exit, 0, 0, 0, 0, 0);
++		}
++	}
++	(void)sys(SYS_execve, (long)("/" ISOBOOT_INIT), (long)argv,
++	    (long)envp, 0, 0);
++	(void)sys(SYS_exit, 1, 0, 0, 0, 0);
++	for (;;)
++		;
++}
+diff --git a/stand/efi/loader/isoboot_openbsd.c b/stand/efi/loader/isoboot_openbsd.c
+new file mode 100644
+index 0000000..2c6156f
+--- /dev/null
++++ b/stand/efi/loader/isoboot_openbsd.c
+@@ -0,0 +1,227 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++
++/*
++ * NextBSD: the OpenBSD half of isoboot.  This is code for OpenBSD's amd64
++ * kernel, not part of the loader: loader.efi puts it in the place of the
++ * kernel's code to boot over NFS as the kernel is read (isoboot_bsd.c).
++ *
++ * OpenBSD's kernel takes its disks as they are, and there is no RAM disk or
++ * module to change that from.  It does read a label from each disk, though,
++ * and for a disk without one makes it up.  So the label of the disk that
++ * the image is on gets the image as its partition a, an ISO 9660 one, which
++ * is what the image would have on a disk of its own; and that is the root.
++ * Only the kernel's copy of the label changes, nothing on the disk.
++ *
++ * The code has no data and calls nothing but what it is given.
++ */
++
++#include "isoboot_openbsd.h"
++#include "isoboot.h"
++
++typedef unsigned char u8;
++typedef unsigned short u16;
++typedef unsigned int u32;
++typedef unsigned long long u64;
++
++/* OpenBSD's sys/disklabel.h: the format on disks, so it stays the same. */
++struct partition {
++	u32	p_size;
++	u32	p_offset;
++	u16	p_offseth;
++	u16	p_sizeh;
++	u8	p_fstype;
++	u8	p_fragblock;
++	u16	p_cpg;
++};
++struct disklabel {
++	u32	d_magic;
++	u16	d_type;
++	u16	d_subtype;
++	char	d_typename[16];
++	char	d_packname[16];
++	u32	d_secsize;
++	u32	d_nsectors;
++	u32	d_ntracks;
++	u32	d_ncylinders;
++	u32	d_secpercyl;
++	u32	d_secperunit;
++	u8	d_uid[8];
++	u32	d_acylinders;
++	u16	d_bstarth;
++	u16	d_bendh;
++	u32	d_bstart;
++	u32	d_bend;
++	u32	d_flags;
++	u32	d_spare4[5];
++	u16	d_secperunith;
++	u16	d_version;
++	u32	d_spare[4];
++	u32	d_magic2;
++	u16	d_checksum;
++	u16	d_npartitions;
++	u32	d_spare2;
++	u32	d_spare3;
++	struct partition d_partitions[16];
++};
++_Static_assert(__builtin_offsetof(struct disklabel, d_partitions) == 148,
++    "struct disklabel");
++#define	FS_ISO9660	12
++
++/*
++ * The code is moved: it must find its data from where it is.  This is in the
++ * middle of it, for the loader to find by its magic number and fill in.
++ */
++extern struct nbiso_obsd nbiso __attribute__((__visibility__("hidden")));
++extern const char nbiso_drivers[] __attribute__((__visibility__("hidden")));
++__asm__(
++"	.section .text, \"ax\"\n"
++"	.globl nbiso\n"
++"	.hidden nbiso\n"
++"nbiso:	.quad 0x31304453424f424e\n"
++"	.long nbiso_label - nbiso\n"
++"	.long nbiso_root - nbiso\n"
++"	.fill 9, 8, 0\n"
++"	.globl nbiso_drivers\n"
++"	.hidden nbiso_drivers\n"
++"nbiso_drivers: .asciz \"sdwd\"\n"
++"	.previous\n");
++_Static_assert(sizeof(struct nbiso_obsd) == 16 + 9 * 8, "struct nbiso_obsd");
++
++typedef int readdoslabel_t(void *, void *, struct disklabel *, long long *,
++    int);
++typedef int readdisksector_t(void *, void *, struct disklabel *, u64);
++typedef void setroot_t(void *, int, int);
++typedef void *parsedisk_t(char *, int, int, int *);
++typedef int tsleep_nsec_t(const volatile void *, int, const char *, u64);
++
++/*
++ * A buffer's memory.  Where struct buf has it differs between releases, but
++ * it is the only page-aligned kernel address there.
++ */
++static const u8 *
++buf_data(const void *bp, int n)
++{
++	const u64 *p = bp;
++	int i;
++
++	for (i = 0; i < 40; i++)
++		if ((p[i] & 0xfff) == 0 && p[i] >> 47 == 0x1ffff && n-- == 0)
++			return ((const u8 *)p[i]);
++	return ((const u8 *)0);
++}
++
++/* In place of readdoslabel(), as readdisklabel() calls it. */
++__attribute__((__used__)) int
++nbiso_label(void *bp, void *strat, struct disklabel *lp, long long *partoff,
++    int spoofonly)
++{
++	const struct nbiso_obsd *nb = &nbiso;
++	struct partition *pp = &lp->d_partitions[0];
++	const u8 *data;
++	u64 h, i, start, size, sector;
++	u32 done, bs = lp->d_secsize;
++	int n, rc;
++
++	rc = ((readdoslabel_t *)nb->readdoslabel)(bp, strat, lp, partoff,
++	    spoofonly);
++	if (bs < 512 || bs > 4096 || (nb->off | nb->size) & (bs - 1))
++		return (rc);
++	/* No division: sector sizes are powers of 2. */
++	for (n = 9; bs >> n != 1; n++)
++		;
++	start = nb->off >> n;
++	size = nb->size >> n;
++	if (start + size > ((u64)lp->d_secperunith << 32 | lp->d_secperunit))
++		return (rc);
++
++	for (n = 0; n < 4; n++) {
++		h = NBISO_HASH_INIT;
++		for (done = 0; done < ISOBOOT_PROBE_LEN; ) {
++			sector = nb->off + ISOBOOT_PROBE_OFF + done;
++			i = sector & (bs - 1);
++			if (((readdisksector_t *)nb->readdisksector)(bp,
++			    strat, lp, (sector - i) >> __builtin_ctz(bs)) != 0)
++				return (rc);
++			if ((data = buf_data(bp, n)) == (const u8 *)0)
++				return (rc);
++			for (; i < bs && done < ISOBOOT_PROBE_LEN; i++, done++)
++				h = NBISO_HASH(h, data[i]);
++		}
++		if (h == nb->hash)
++			break;
++	}
++	if (n == 4)
++		return (rc);
++
++	pp->p_offset = (u32)start;
++	pp->p_offseth = start >> 32;
++	pp->p_size = (u32)size;
++	pp->p_sizeh = size >> 32;
++	pp->p_fstype = FS_ISO9660;
++	pp->p_fragblock = 0;
++	pp->p_cpg = 0;
++	/* The disk is known by its label's identifier, which is ours now. */
++	*(u64 *)(void *)lp->d_uid = nb->hash;
++	*(volatile u64 *)nb->bootduid = nb->hash;
++	return (0);
++}
++
++/*
++ * In place of setroot(), as diskconf() calls it with what it made of the
++ * boot loader's CD-ROM drive: nothing.  setroot() takes the disk with the
++ * identifier in bootduid, but only if it is given any disk at all.
++ */
++__attribute__((__used__)) void
++nbiso_root(void *bootdv, int part, int flags)
++{
++	const struct nbiso_obsd *nb = &nbiso;
++	volatile u64 *duid = (volatile u64 *)nb->bootduid;
++	char name[4];
++	void *dv = (void *)0;
++	int i, dev;
++
++	/* A USB disk may still be on its way. */
++	for (i = 0; i < 300 && *duid != nb->hash; i++)
++		(void)((tsleep_nsec_t *)nb->tsleep_nsec)(nb, 32,
++		    nbiso_drivers, 100000000ULL);
++	if (*duid == nb->hash) {
++		for (i = 0; i < 20 && dv == (void *)0; i++) {
++			name[0] = nbiso_drivers[i / 10 * 2];
++			name[1] = 'd';
++			name[2] = '0' + i % 10;
++			name[3] = '\0';
++			dv = ((parsedisk_t *)nb->parsedisk)(name, 3, 0, &dev);
++		}
++		if (dv != (void *)0) {
++			bootdv = dv;
++			part = 0;
++		}
++	}
++	((setroot_t *)nb->setroot)(bootdv, part, flags);
++}
+diff --git a/stand/efi/loader/isoboot_openbsd.h b/stand/efi/loader/isoboot_openbsd.h
+new file mode 100644
+index 0000000..1d32960
+--- /dev/null
++++ b/stand/efi/loader/isoboot_openbsd.h
+@@ -0,0 +1,59 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++
++/*
++ * NextBSD: what isoboot's OpenBSD half needs to know.  loader.efi fills
++ * this in, in the code of isoboot_openbsd.c.
++ */
++
++#ifndef _ISOBOOT_OPENBSD_H_
++#define	_ISOBOOT_OPENBSD_H_
++
++#define	NBISO_OBSD_MAGIC	0x31304453424f424eULL	/* "NBOBSD01" */
++
++struct nbiso_obsd {
++	unsigned long long	magic;
++	int			label;		/* the hooks, from here */
++	int			root;
++	unsigned long long	off;		/* of the image, in bytes */
++	unsigned long long	size;
++	unsigned long long	hash;		/* of its volume descriptor */
++	/* The kernel's functions and variables. */
++	unsigned long long	readdoslabel;
++	unsigned long long	readdisksector;
++	unsigned long long	setroot;
++	unsigned long long	parsedisk;
++	unsigned long long	tsleep_nsec;
++	unsigned long long	bootduid;
++};
++
++/* FNV-1a, 64 bits. */
++#define	NBISO_HASH_INIT		0xcbf29ce484222325ULL
++#define	NBISO_HASH(h, c)	(((h) ^ (c)) * 0x100000001b3ULL)
++
++#endif /* _ISOBOOT_OPENBSD_H_ */
+diff --git a/stand/efi/loader/isoboot_xz.h b/stand/efi/loader/isoboot_xz.h
+new file mode 100644
+index 0000000..fea7915
+--- /dev/null
++++ b/stand/efi/loader/isoboot_xz.h
+@@ -0,0 +1,68 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++
++/*
++ * NextBSD: the XZ Embedded decoder (public domain, sys/contrib/xz-embedded)
++ * for isoboot.  Its sources include "xz_config.h", which is this file with
++ * the loader's allocator (see the Makefile).
++ */
++
++#ifndef _ISOBOOT_XZ_H_
++#define	_ISOBOOT_XZ_H_
++
++#include <sys/param.h>
++#include <sys/endian.h>
++#include <stand.h>
++
++#define	XZ_PREBOOT	1
++#define	XZ_DEC_DYNALLOC	1
++#undef	XZ_EXTERN
++#define	XZ_EXTERN	extern
++#define	STATIC
++#define	INIT
++
++void	*isoboot_bigalloc(size_t);
++void	isoboot_bigfree(void *);
++
++#undef	offsetof	/* it has <sys/stddef.h> */
++#include <linux/xz.h>
++
++#define	kmalloc(size, flags)	isoboot_bigalloc(size)
++#define	kfree(p)		isoboot_bigfree(p)
++#define	vmalloc(size)		isoboot_bigalloc(size)
++#define	vfree(p)		isoboot_bigfree(p)
++
++#define	memeq(a, b, size)	(memcmp((a), (b), (size)) == 0)
++#define	memzero(buf, size)	memset((buf), 0, (size))
++#ifndef min
++#define	min(x, y)		MIN((x), (y))
++#endif
++#define	min_t(type, x, y)	MIN((type)(x), (type)(y))
++#define	get_le32(p)		le32dec(p)
++
++#endif /* _ISOBOOT_XZ_H_ */
+diff --git a/stand/libsa/Makefile b/stand/libsa/Makefile
+index a0bc47f..64b7c4c 100644
+--- a/stand/libsa/Makefile
++++ b/stand/libsa/Makefile
+@@ -136,7 +136,7 @@ SRCS+=	bootp.c rarp.c bootparam.c
+ 
+ # boot filesystems
+ SRCS+=	ufs.c nfs.c cd9660.c tftp.c gzipfs.c bzipfs.c
+-SRCS+=	dosfs.c ext2fs.c
++SRCS+=	dosfs.c exfat.c ext2fs.c
+ SRCS+=	splitfs.c
+ SRCS+=	pkgfs.c
+ 
+diff --git a/stand/libsa/dosfs.c b/stand/libsa/dosfs.c
+index 38610d9..b8c606a 100644
+--- a/stand/libsa/dosfs.c
++++ b/stand/libsa/dosfs.c
+@@ -963,6 +963,42 @@ fatget(DOS_FS *fs, u_int *c)
+ 	return (0);
+ }
+ 
++/*
++ * NextBSD: call back with each run of an open file's data on the device
++ * (byte offset and length), in file order, for isoboot.
++ */
++int
++dos_extents(struct open_file *fd, int (*cb)(void *, uint64_t, uint64_t),
++    void *arg)
++{
++	DOS_FILE *f = (DOS_FILE *)fd->f_fsdata;
++	DOS_FS *fs = f->fs;
++	uint64_t left, len;
++	u_int c, first, n;
++	int err;
++
++	left = cv4(f->de.size);
++	c = stclus(fs->fatsz, &f->de);
++	while (left > 0) {
++		if (!okclus(fs, c))
++			return (EINVAL);
++		first = c;
++		n = 0;
++		do {
++			n++;
++			if ((err = fatget(fs, &c)) != 0)
++				return (err);
++		} while (c == first + n && blkbyt(fs, (uint64_t)n) < left);
++		len = MIN(blkbyt(fs, (uint64_t)n), left);
++		err = cb(arg, secbyt(fs, (uint64_t)fs->lsndta) +
++		    blkbyt(fs, (uint64_t)(first - LOCLUS)), len);
++		if (err != 0)
++			return (err);
++		left -= len;
++	}
++	return (0);
++}
++
+ /*
+  * Is cluster an end-of-chain marker?
+  */
+diff --git a/stand/libsa/exfat.c b/stand/libsa/exfat.c
+new file mode 100644
+index 0000000..1d5967d
+--- /dev/null
++++ b/stand/libsa/exfat.c
+@@ -0,0 +1,499 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++
++/*
++ * NextBSD: exFAT, read only, written from Microsoft's published "exFAT file
++ * system specification".  exFAT is what USB sticks that hold images over
++ * 4 GB are formatted with.
++ */
++
++#include <sys/param.h>
++#include <sys/disk.h>
++#include <sys/endian.h>
++
++#include "stand.h"
++
++#define	FIRST_CLUSTER	2
++#define	ENTRY_SIZE	32
++#define	FAT_CACHE	4096		/* bytes, a multiple of any sector */
++
++/* Directory entry types (section 6). */
++#define	ENT_END		0x00
++#define	ENT_FILE	0x85
++#define	ENT_STREAM	0xc0
++#define	ENT_NAME	0xc1
++#define	ATTR_DIRECTORY	0x10
++#define	FLAG_NOFATCHAIN	0x02
++#define	NAME_CHARS	15		/* in each name entry */
++
++struct exnode {
++	uint32_t	first;		/* cluster; 0 for an empty file */
++	uint64_t	size;		/* readable: ValidDataLength */
++	bool		contiguous;	/* no FAT chain */
++	bool		dir;
++};
++
++struct exfile {
++	struct open_file	*dev;
++	uint32_t	clusters;	/* in the heap */
++	uint64_t	fat;		/* byte offsets on the device */
++	uint64_t	heap;
++	uint64_t	fatlen;
++	int		clshift;
++	uint64_t	fatpos;		/* of what fatbuf holds */
++	bool		fatvalid;
++	struct exnode	node;
++	uint64_t	pos;
++	/* Where the last read ended, so reading on doesn't start again. */
++	uint32_t	curidx;
++	uint32_t	curcl;
++	char		*secbuf;
++	unsigned	secsize;
++	char		fatbuf[FAT_CACHE];
++};
++
++static int	exfat_open(const char *, struct open_file *);
++static int	exfat_close(struct open_file *);
++static int	exfat_read(struct open_file *, void *, size_t, size_t *);
++static off_t	exfat_seek(struct open_file *, off_t, int);
++static int	exfat_stat(struct open_file *, struct stat *);
++static int	exfat_readdir(struct open_file *, struct dirent *);
++
++struct fs_ops exfat_fsops = {
++	.fs_name = "exfat",
++	.fs_flags = 0,
++	.fo_open = exfat_open,
++	.fo_close = exfat_close,
++	.fo_read = exfat_read,
++	.fo_write = null_write,
++	.fo_seek = exfat_seek,
++	.fo_stat = exfat_stat,
++	.fo_readdir = exfat_readdir,
++};
++
++/* Read whole sectors. */
++static int
++exfat_devread(struct exfile *x, uint64_t off, void *buf, size_t len)
++{
++	size_t got;
++	int rc;
++
++	rc = (x->dev->f_dev->dv_strategy)(x->dev->f_devdata, F_READ,
++	    off / DEV_BSIZE, len, buf, &got);
++	if (rc == 0 && got != len)
++		rc = EIO;
++	return (rc);
++}
++
++static int
++exfat_bytes(struct exfile *x, uint64_t off, char *buf, size_t len)
++{
++	size_t n, skip;
++	int rc;
++
++	while (len > 0) {
++		skip = off % x->secsize;
++		if (skip == 0 && len >= x->secsize) {
++			n = rounddown2(len, x->secsize);
++			rc = exfat_devread(x, off, buf, n);
++		} else {
++			n = MIN(len, x->secsize - skip);
++			rc = exfat_devread(x, off - skip, x->secbuf,
++			    x->secsize);
++			if (rc == 0)
++				memcpy(buf, x->secbuf + skip, n);
++		}
++		if (rc != 0)
++			return (rc);
++		off += n;
++		buf += n;
++		len -= n;
++	}
++	return (0);
++}
++
++static bool
++exfat_ok(const struct exfile *x, uint32_t cl)
++{
++	return (cl >= FIRST_CLUSTER && cl - FIRST_CLUSTER < x->clusters);
++}
++
++static int
++exfat_next(struct exfile *x, const struct exnode *n, uint32_t *cl)
++{
++	uint64_t off = (uint64_t)*cl * 4, block;
++	int rc;
++
++	if (n->contiguous) {
++		(*cl)++;
++		return (0);
++	}
++	if (off + 4 > x->fatlen)
++		return (EINVAL);
++	block = rounddown2(off, FAT_CACHE);
++	if (!x->fatvalid || x->fatpos != block) {
++		x->fatvalid = false;
++		rc = exfat_bytes(x, x->fat + block, x->fatbuf,
++		    MIN(FAT_CACHE, x->fatlen - block));
++		if (rc != 0)
++			return (rc);
++		x->fatpos = block;
++		x->fatvalid = true;
++	}
++	*cl = le32dec(x->fatbuf + (off - block));
++	return (0);
++}
++
++/* Read from a node.  A directory's end is its last cluster's: size 0. */
++static int
++exfat_nodread(struct exfile *x, const struct exnode *n, uint64_t pos,
++    char *buf, size_t len, size_t *got)
++{
++	uint32_t cl, i, idx, run, start;
++	uint64_t avail;
++	size_t want;
++	int rc;
++
++	*got = 0;
++	idx = 0;
++	cl = n->first;
++	if (n == &x->node && x->curidx != 0 &&
++	    x->curidx <= pos >> x->clshift) {
++		idx = x->curidx;
++		cl = x->curcl;
++	}
++	if (n->size != 0 || !n->dir)
++		len = pos >= n->size ? 0 : MIN(len, n->size - pos);
++	if (len == 0)
++		return (0);
++	for (i = pos >> x->clshift; idx < i; idx++) {
++		if (!exfat_ok(x, cl))
++			return (n->dir ? 0 : EINVAL);
++		if ((rc = exfat_next(x, n, &cl)) != 0)
++			return (rc);
++	}
++	while (len > 0) {
++		if (!exfat_ok(x, cl))
++			return (n->dir ? 0 : EINVAL);
++		/* As many clusters in a row as there are. */
++		if (n == &x->node) {
++			x->curidx = idx;
++			x->curcl = cl;
++		}
++		start = cl;
++		run = 0;
++		avail = 0;
++		do {
++			run++;
++			idx++;
++			if ((rc = exfat_next(x, n, &cl)) != 0)
++				return (rc);
++			avail = ((uint64_t)run << x->clshift) -
++			    (pos & ((1U << x->clshift) - 1));
++		} while (avail < len && cl == start + run && exfat_ok(x, cl));
++		want = MIN(avail, len);
++		rc = exfat_bytes(x, x->heap +
++		    ((uint64_t)(start - FIRST_CLUSTER) << x->clshift) +
++		    (pos & ((1U << x->clshift) - 1)), buf, want);
++		if (rc != 0)
++			return (rc);
++		pos += want;
++		buf += want;
++		len -= want;
++		*got += want;
++	}
++	return (0);
++}
++
++/*
++ * The next file in a directory: its node, and its name in ASCII ('?' for
++ * what isn't).  ENOENT at the end.
++ */
++static int
++exfat_entry(struct exfile *x, const struct exnode *dir, uint64_t *pos,
++    struct exnode *n, char *name, size_t namesize)
++{
++	uint8_t e[ENTRY_SIZE];
++	size_t got, len, namelen;
++	int i, more, rc;
++	uint16_t c;
++	bool file, stream;
++
++	file = stream = false;
++	more = 0;
++	len = namelen = 0;
++	for (;;) {
++		rc = exfat_nodread(x, dir, *pos, (char *)e, sizeof(e), &got);
++		if (rc != 0)
++			return (rc);
++		if (got != sizeof(e) || e[0] == ENT_END)
++			return (ENOENT);
++		*pos += sizeof(e);
++		if (e[0] == ENT_FILE) {
++			memset(n, 0, sizeof(*n));
++			file = true;
++			stream = false;
++			more = e[1];
++			len = 0;
++			n->dir = (le16dec(e + 4) & ATTR_DIRECTORY) != 0;
++			continue;
++		}
++		if (!file)
++			continue;
++		if (e[0] == ENT_STREAM && !stream) {
++			stream = true;
++			n->contiguous = (e[1] & FLAG_NOFATCHAIN) != 0;
++			namelen = e[3];
++			n->size = le64dec(e + 8);
++			n->first = le32dec(e + 20);
++		} else if (e[0] == ENT_NAME && stream) {
++			for (i = 0; i < NAME_CHARS && len < namelen; i++) {
++				c = le16dec(e + 2 + i * 2);
++				if (len + 1 < namesize)
++					name[len] = c < 0x80 ? c : '?';
++				len++;
++			}
++		} else if ((e[0] & 0x80) == 0) {
++			file = false;	/* deleted, or damaged */
++			continue;
++		}
++		if (--more == 0) {
++			if (!stream || len == 0) {
++				file = false;
++				continue;
++			}
++			name[MIN(len, namesize - 1)] = '\0';
++			return (0);
++		}
++	}
++}
++
++static int
++exfat_lookup(struct exfile *x, const char *path)
++{
++	struct exnode dir, n;
++	char name[256];
++	uint64_t pos;
++	size_t len;
++	int rc;
++
++	for (;;) {
++		while (*path == '/')
++			path++;
++		if (*path == '\0')
++			return (0);
++		if (!x->node.dir)
++			return (ENOTDIR);
++		len = strcspn(path, "/");
++		dir = x->node;
++		pos = 0;
++		do {
++			rc = exfat_entry(x, &dir, &pos, &n, name,
++			    sizeof(name));
++			if (rc != 0)
++				return (rc);
++		} while (strlen(name) != len ||
++		    strncasecmp(name, path, len) != 0);
++		x->node = n;
++		path += len;
++	}
++}
++
++static int
++exfat_open(const char *path, struct open_file *f)
++{
++	struct exfile *x;
++	uint8_t *bs;
++	unsigned secsize;
++	int rc, secshift;
++
++	if (ioctl(f->f_id, DIOCGSECTORSIZE, &secsize) != 0)
++		return (EINVAL);
++	if (secsize < DEV_BSIZE || secsize > FAT_CACHE)
++		return (EINVAL);
++	if ((x = calloc(1, sizeof(*x))) == NULL)
++		return (ENOMEM);
++	if ((x->secbuf = malloc(secsize)) == NULL) {
++		free(x);
++		return (ENOMEM);
++	}
++	x->dev = f;
++	x->secsize = secsize;
++	bs = (uint8_t *)x->secbuf;
++	if (exfat_devread(x, 0, bs, secsize) != 0 ||
++	    memcmp(bs + 3, "EXFAT   ", 8) != 0) {
++		rc = EINVAL;
++		goto fail;
++	}
++	secshift = bs[108];
++	x->clshift = secshift + bs[109];
++	if (secshift < 9 || secshift > 12 || x->clshift > 25) {
++		rc = EINVAL;
++		goto fail;
++	}
++	x->fat = (uint64_t)le32dec(bs + 80) << secshift;
++	x->fatlen = (uint64_t)le32dec(bs + 84) << secshift;
++	x->heap = (uint64_t)le32dec(bs + 88) << secshift;
++	x->clusters = le32dec(bs + 92);
++	x->node.first = le32dec(bs + 96);
++	x->node.dir = true;
++	/* TexFAT's second FAT, when it is the active one. */
++	if (bs[110] == 2 && (le16dec(bs + 106) & 1) != 0)
++		x->fat += x->fatlen;
++	if ((rc = exfat_lookup(x, path)) != 0)
++		goto fail;
++	f->f_fsdata = x;
++	return (0);
++fail:
++	free(x->secbuf);
++	free(x);
++	return (rc);
++}
++
++static int
++exfat_close(struct open_file *f)
++{
++	struct exfile *x = f->f_fsdata;
++
++	f->f_fsdata = NULL;
++	if (x != NULL) {
++		free(x->secbuf);
++		free(x);
++	}
++	return (0);
++}
++
++static int
++exfat_read(struct open_file *f, void *buf, size_t size, size_t *resid)
++{
++	struct exfile *x = f->f_fsdata;
++	size_t got;
++	int rc;
++
++	if (x->node.dir)
++		return (EISDIR);
++	rc = exfat_nodread(x, &x->node, x->pos, buf, size, &got);
++	x->pos += got;
++	if (resid != NULL)
++		*resid = size - got;
++	return (rc);
++}
++
++static off_t
++exfat_seek(struct open_file *f, off_t offset, int where)
++{
++	struct exfile *x = f->f_fsdata;
++
++	switch (where) {
++	case SEEK_SET:
++		break;
++	case SEEK_CUR:
++		offset += x->pos;
++		break;
++	case SEEK_END:
++		offset += x->node.size;
++		break;
++	default:
++		errno = EINVAL;
++		return (-1);
++	}
++	if (offset < 0 || (uint64_t)offset > x->node.size) {
++		errno = EINVAL;
++		return (-1);
++	}
++	if ((uint64_t)offset < x->pos)
++		x->curidx = 0;
++	x->pos = offset;
++	return (offset);
++}
++
++static int
++exfat_stat(struct open_file *f, struct stat *sb)
++{
++	struct exfile *x = f->f_fsdata;
++
++	memset(sb, 0, sizeof(*sb));
++	sb->st_mode = x->node.dir ? S_IFDIR | 0555 : S_IFREG | 0444;
++	sb->st_nlink = 1;
++	sb->st_size = x->node.size;
++	return (0);
++}
++
++static int
++exfat_readdir(struct open_file *f, struct dirent *d)
++{
++	struct exfile *x = f->f_fsdata;
++	struct exnode n;
++	int rc;
++
++	if (!x->node.dir)
++		return (ENOTDIR);
++	rc = exfat_entry(x, &x->node, &x->pos, &n, d->d_name,
++	    sizeof(d->d_name));
++	if (rc != 0)
++		return (rc);
++	d->d_fileno = n.first;
++	d->d_reclen = sizeof(*d);
++	d->d_type = n.dir ? DT_DIR : DT_REG;
++	d->d_namlen = strlen(d->d_name);
++	return (0);
++}
++
++/*
++ * Call back with each run of an open file's data on the device (byte offset
++ * and length), in file order, for isoboot.
++ */
++int
++exfat_extents(struct open_file *f, int (*cb)(void *, uint64_t, uint64_t),
++    void *arg)
++{
++	struct exfile *x = f->f_fsdata;
++	uint64_t left, len;
++	uint32_t cl, first, n;
++	int rc;
++
++	cl = x->node.first;
++	for (left = x->node.size; left > 0; left -= len) {
++		if (!exfat_ok(x, cl))
++			return (EINVAL);
++		first = cl;
++		n = 0;
++		do {
++			n++;
++			if ((rc = exfat_next(x, &x->node, &cl)) != 0)
++				return (rc);
++		} while (cl == first + n &&
++		    ((uint64_t)n << x->clshift) < left);
++		len = MIN((uint64_t)n << x->clshift, left);
++		rc = cb(arg, x->heap +
++		    ((uint64_t)(first - FIRST_CLUSTER) << x->clshift), len);
++		if (rc != 0)
++			return (rc);
++	}
++	return (0);
++}
+diff --git a/stand/libsa/stand.h b/stand/libsa/stand.h
+index aaba0aa..e5372a2 100644
+--- a/stand/libsa/stand.h
++++ b/stand/libsa/stand.h
+@@ -125,6 +125,7 @@ struct fs_ops {
+  * libsa-supplied filesystems
+  */
+ extern struct fs_ops ufs_fsops;
++extern struct fs_ops exfat_fsops;
+ extern struct fs_ops tftp_fsops;
+ extern struct fs_ops nfs_fsops;
+ extern struct fs_ops cd9660_fsops;
+@@ -328,6 +329,14 @@ extern ssize_t	read(int, void *, size_t);
+ extern ssize_t	write(int, const void *, size_t);
+ extern int	ioctl(int, u_long, void *);
+ extern struct	dirent *readdirfd(int);
++
++/* NextBSD: where a file's data is on its device; for isoboot. */
++extern int	dos_extents(struct open_file *,
++		    int (*)(void *, uint64_t, uint64_t), void *);
++extern int	ufs_extents(struct open_file *,
++		    int (*)(void *, uint64_t, uint64_t), void *);
++extern int	exfat_extents(struct open_file *,
++		    int (*)(void *, uint64_t, uint64_t), void *);
+ extern void	preload(int);
+ 
+ extern void	srandom(unsigned int);
+diff --git a/stand/libsa/ufs.c b/stand/libsa/ufs.c
+index 868e8d4..7a5098b 100644
+--- a/stand/libsa/ufs.c
++++ b/stand/libsa/ufs.c
+@@ -960,3 +960,39 @@ ufs_unmount(const char *dev __unused, void *data)
+ 	free(mnt);
+ 	return (0);
+ }
++
++/*
++ * NextBSD: call back with each run of an open file's data on the device
++ * (byte offset and length), in file order, for isoboot.
++ */
++int
++ufs_extents(struct open_file *f, int (*cb)(void *, uint64_t, uint64_t),
++    void *arg)
++{
++	struct file *fp = (struct file *)f->f_fsdata;
++	struct fs *fs = fp->f_fs;
++	ufs2_daddr_t blk, dblk;
++	uint64_t len, off, runlen, runoff, size;
++	int rc;
++
++	size = DIP(fp, di_size);
++	runoff = runlen = 0;
++	for (blk = 0; lblktosize(fs, (uint64_t)blk) < size; blk++) {
++		if ((rc = block_map(f, blk, &dblk)) != 0)
++			return (rc);
++		if (dblk == 0)
++			return (EINVAL);	/* a hole */
++		off = (uint64_t)fsbtodb(fs, dblk) * DEV_BSIZE;
++		len = MIN((uint64_t)fs->fs_bsize,
++		    size - lblktosize(fs, (uint64_t)blk));
++		if (runlen != 0 && off == runoff + runlen) {
++			runlen += len;
++			continue;
++		}
++		if (runlen != 0 && (rc = cb(arg, runoff, runlen)) != 0)
++			return (rc);
++		runoff = off;
++		runlen = len;
++	}
++	return (runlen != 0 ? cb(arg, runoff, runlen) : 0);
++}
+diff --git a/stand/lua/Makefile b/stand/lua/Makefile
+index f376661..21de95c 100644
+--- a/stand/lua/Makefile
++++ b/stand/lua/Makefile
+@@ -20,6 +20,7 @@ FILES=	cli.lua \
+ 	core.lua \
+ 	drawer.lua \
+ 	hook.lua \
++	iso.lua \
+ 	loader.lua \
+ 	gfx-beastie.lua \
+ 	gfx-beastiebw.lua \
+diff --git a/stand/lua/cli.lua b/stand/lua/cli.lua
+index ad1d210..5f8e276 100644
+--- a/stand/lua/cli.lua
++++ b/stand/lua/cli.lua
+@@ -145,7 +145,13 @@ end
+ -- the first. The text form of the Startup Manager.
+ local function nbChooseVersion()
+ 	local list = nbVersions()
++	local ok, iso = pcall(require, "iso")
+ 
++	if ok and iso.available() then
++		for _, v in ipairs(iso.list(true)) do
++			list[#list + 1] = v
++		end
++	end
+ 	if #list == 0 then
+ 		print("No installed versions found (this isn't a ZFS install).")
+ 		return true
+@@ -154,24 +160,27 @@ local function nbChooseVersion()
+ 	for i, v in ipairs(list) do
+ 		print("  " .. i .. "  " .. v.name)
+ 	end
+-	if #list == 1 then
++	if #list == 1 and list[1].iso == nil then
+ 		return true
+ 	end
+ 	printc("Number, or Return for " .. list[1].name .. ": ")
+ 	while true do
+ 		local ch = io.getchar()
+ 
+-		if ch == 13 or ch == 10 then
+-			print("")
+-			return true
+-		end
+ 		if ch == 27 then
+ 			print("")
+ 			return false
+ 		end
+ 		local n = ch - 48
++		if ch == 13 or ch == 10 then
++			n = 1
++		end
+ 		if n >= 1 and n <= #list and n <= 9 then
+ 			print(tostring(n))
++			if list[n].iso ~= nil then
++				iso.start(list[n].iso)
++				return false
++			end
+ 			if n > 1 then
+ 				nbStartOnce(list[n])
+ 			end
+@@ -205,6 +214,32 @@ cli.bootenv = function(...)
+ 	    ". Type bootenv to list them.")
+ end
+ 
++-- isoboot: the disc images found, isoboot <name or file> [argument ...]
++-- starts one (iso.lua; the work is loader.efi's own isoboot command).
++cli.isoboot = function(...)
++	local _, argv = cli.arguments(...)
++	local iso = require("iso")
++
++	if not iso.available() then
++		print("This loader can't start disc images.")
++		return
++	end
++	if #argv > 0 then
++		local file, args = core.popFrontTable(argv)
++		iso.start(iso.resolve(file), args)
++		return
++	end
++	local list = iso.list(true)
++	if #list == 0 then
++		print("No disc images (.iso, .img) found in " ..
++		    iso.path() .. " or on another disk.")
++		return
++	end
++	for _, v in ipairs(list) do
++		print("  " .. v.name .. "  (" .. v.iso .. ")")
++	end
++end
++
+ -- Module exports
+ 
+ function cli.boot(...)
+diff --git a/stand/lua/iso.lua b/stand/lua/iso.lua
+new file mode 100644
+index 0000000..3cea286
+--- /dev/null
++++ b/stand/lua/iso.lua
+@@ -0,0 +1,137 @@
++--
++-- SPDX-License-Identifier: BSD-2-Clause
++--
++-- NextBSD: disc images to start from their files (.iso, .img).
++--
++-- They are looked for in the directories of nextbsd_iso_path, separated by
++-- semicolons (a directory can name its device: disk1p1:/images).
++-- iso.list(true), for a person who is choosing, also looks for those, and
++-- in the top directory, on every partition of every disk, which takes
++-- longer.  With /Local or /usr on a partition of its own, what is in it is
++-- found there.  Starting one is loader.efi's isoboot command
++-- (stand/efi/loader/isoboot.c).
++--
++
++local iso = {}
++
++local PATH = "/isos;/boot/isos;/Local/Library/Boot/Images"
++-- How far to look for other disks and their partitions (GPT, and MBR
++-- slices, which the loader takes as diskNpM too).
++local DISKS, PARTS = 8, 8
++
++function iso.path()
++	return loader.getenv("nextbsd_iso_path") or PATH
++end
++
++-- Whether this loader has the isoboot command (loader.efi does).
++function iso.available()
++	return loader.has_command("isoboot") == true
++end
++
++local function isImage(name)
++	local ext = name:lower():match("%.(%w+)$")
++
++	-- macOS leaves "._name.iso" beside each file on a FAT disk.
++	return (ext == "iso" or ext == "img") and name:sub(1, 1) ~= "."
++end
++
++local function add(list, seen, dir)
++	-- lfs.dir raises an error for a directory that isn't there.
++	if lfs.attributes(dir, "mode") ~= "directory" then
++		return
++	end
++	local prefix = dir:sub(-1) == "/" and dir or dir .. "/"
++	local ok, iter, state = pcall(lfs.dir, dir)
++
++	if not ok then
++		return
++	end
++	for name in iter, state do
++		local file = prefix .. name
++
++		if isImage(name) and not seen[file] and
++		    lfs.attributes(file, "mode") == "file" then
++			seen[file] = true
++			-- In order of name: there is no table library.
++			local i = #list + 1
++			while i > 1 and
++			    list[i - 1].name:lower() > name:lower() do
++				list[i] = list[i - 1]
++				i = i - 1
++			end
++			list[i] = { name = name, iso = file }
++		end
++	end
++end
++
++function iso.list(everywhere)
++	local list, seen = {}, {}
++	local here = loader.getenv("currdev") or ""
++
++	-- An image has to be where another kernel can read it from the disk,
++	-- which ZFS doesn't allow for.
++	local onzfs = here:sub(1, 4) == "zfs:"
++	for dir in iso.path():gmatch("[^;]+") do
++		if dir:sub(1, 4) ~= "zfs:" and
++		    not (onzfs and dir:sub(1, 1) == "/") then
++			add(list, seen, dir)
++		end
++	end
++	if not everywhere then
++		return list
++	end
++	-- The disk the system is on was looked at above.
++	local function look(dev)
++		if dev .. ":" == here or
++		    lfs.attributes(dev .. ":/", "mode") ~= "directory" then
++			return
++		end
++		add(list, seen, dev .. ":/")
++		for dir in iso.path():gmatch("[^;]+") do
++			-- Those that name a device are not for others.
++			if dir:sub(1, 1) == "/" then
++				add(list, seen, dev .. ":" .. dir)
++				local rest = dir:match("^/Local(/.+)$")
++				if rest ~= nil then
++					add(list, seen, dev .. ":" .. rest)
++				end
++			end
++		end
++	end
++	for d = 0, DISKS - 1 do
++		for p = 1, PARTS do
++			look("disk" .. d .. "p" .. p)
++		end
++	end
++	return list
++end
++
++-- The file for a name as listed, in any case (FAT's short names are all
++-- capitals); anything else is a file already.
++function iso.resolve(name)
++	if name:find("[/:]") == nil then
++		for _, v in ipairs(iso.list(true)) do
++			if v.name:lower() == name:lower() then
++				return v.iso
++			end
++		end
++	end
++	return name
++end
++
++-- The loader's Lua has no table library, and so no table.unpack.
++local function unpack(t, i)
++	i = i or 1
++	if i <= #t then
++		return t[i], unpack(t, i + 1)
++	end
++end
++
++-- Start one.  Returns only when it couldn't, or its boot loader was left.
++function iso.start(file, args)
++	if loader.command("isoboot", file, unpack(args or {})) ~= 0 then
++		print("isoboot: " .. loader.command_error())
++	end
++end
++
++return iso
+diff --git a/stand/lua/startup.lua b/stand/lua/startup.lua
+index 92b8f73..0861d35 100644
+--- a/stand/lua/startup.lua
++++ b/stand/lua/startup.lua
+@@ -16,6 +16,9 @@
+ -- opens the loader prompt.  To change which version starts every time,
+ -- use Installed Versions in Update.
+ --
++-- Opened to stay (Option or boot -r), it also shows the disc images it
++-- finds (iso.lua), which start from their files.
++--
+ -- Drawn with the loader's framebuffer: gfx.fb_fill_rgb for the grey,
+ -- PNGs from /boot/images blended with gfx.fb_putimage, and the names in
+ -- the console font with gfx.fb_text, which leaves the grey behind them.
+@@ -81,6 +84,23 @@ local function versions()
+ 	return list
+ end
+ 
++-- Add the disc images.  Without boot environments (a UFS install) the
++-- installed system gets a place of its own before them.
++local function addImages(list)
++	local ok, iso = pcall(require, "iso")
++
++	if not ok or not iso.available() then
++		return
++	end
++	local images = iso.list(true)
++	if #images > 0 and #list == 0 then
++		list[1] = { name = "NextBSD" }
++	end
++	for _, v in ipairs(images) do
++		list[#list + 1] = v
++	end
++end
++
+ -- The usual boot splash, for the moment between a choice and the
+ -- kernel's first paint, as loader.lua paints it.
+ local function splash()
+@@ -187,6 +207,13 @@ local function start(list, sel, flags)
+ 	local v = list[sel]
+ 	local args = ""
+ 
++	if v.iso ~= nil then
++		-- Reading it shows its progress, and it has its own menus.
++		loader.perform("boot-video text")
++		require("screen").clear()
++		require("iso").start(v.iso)
++		return
++	end
+ 	if sel ~= 1 then
+ 		loader.setenv("vfs.root.mountfrom", v.be)
+ 		loader.setenv("currdev", v.be .. ":")
+@@ -269,6 +296,9 @@ function startup.run(secs)
+ 		return false
+ 	end
+ 	local list = versions()
++	if secs == nil then
++		addImages(list)
++	end
+ 	if #list == 0 then
+ 		return false
+ 	end
+-- 
+2.51.0
+
