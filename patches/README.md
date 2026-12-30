@@ -397,6 +397,27 @@ new and BSD-2-Clause; none of it is Ventoy's (GPL).
   `boot -r` (`0022`) shows them after the installed versions; the timed one
   doesn't look for them.
 
+A disk with images and no system of its own starts one of them by itself:
+
+- the only image on it, or the one chosen last;
+- if there are several and none was chosen yet, or the chosen one is gone,
+  the Startup Manager asks;
+- holding a key at the start always opens the Startup Manager (Option, Space
+  or almost any other), and Esc the loader prompt.
+
+The choice is kept in `/boot/isoboot.last` (`nextbsd_iso_last`), a file of
+512 bytes that whoever makes the disk has to put there, on UFS: the loader
+can write over a file, but not make one. Without it nothing is remembered.
+
+`scripts/make-iso-stick.sh` makes such a USB stick on NextBSD, with the
+newest gershwin-on-nextbsd dev image or a given one. It erases the stick:
+
+```sh
+fetch https://raw.githubusercontent.com/probonopd/nextbsd-freebsd-compat/claude/loving-euler-rtoisc/scripts/make-iso-stick.sh
+sudo sh make-iso-stick.sh        # lists the USB disks
+sudo sh make-iso-stick.sh da0    # asks, then erases da0
+```
+
 How it works: `loader.efi` publishes an EFI block device that reads the
 file's sectors, and starts the image's own `\EFI\BOOT\BOOT<arch>.EFI` from
 it with `LoadImage`, so Secure Boot checks it as on a real disc. That ends

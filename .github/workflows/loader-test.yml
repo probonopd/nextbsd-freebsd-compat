@@ -2,7 +2,7 @@ name: Loader for testing (isoboot)
 # Builds this branch's loader and publishes only its files, as the prerelease
 # `isoboot-test`, so an image build can lay them over the packaged ones
 # (patches/README.md, "Trying it in a Gershwin image").  Not for main: there
-# build.yml publishes the whole base as `continuous`.
+# build.yml publishes the whole base as `continuous`.  Only amd64 for now.
 on:
   push:
     branches: ['claude/loving-euler-rtoisc']
@@ -30,8 +30,6 @@ jobs:
         include:
           - target: amd64
             target_arch: amd64
-          - target: arm64
-            target_arch: aarch64
     container:
       image: ghcr.io/nextbsd/nextbsd-toolchain:${{ matrix.target }}-latest
     steps:

@@ -18,6 +18,12 @@ commands in NetBSD's memory disk, and code in OpenBSD's kernel.
 The partition the file is on stays usable from the running system: on Linux
 as a loop device, because the partition itself is replaced by the image.
 
+A disk with images and no system starts the only one, or the one chosen
+last, and otherwise asks.  Holding a key at the start always asks.
+
+The Startup Manager's text under its button never reached the screen: since
+the framebuffer has a shadow copy, gfx_fb_text has to flush it.
+
 New: the isoboot command, stand/lua/iso.lua, which finds the images for it
 and for the Startup Manager, and exFAT (read-only) in libsa.
 
@@ -29,6 +35,7 @@ Carried out-of-tree for NextBSD.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
 ---
+ stand/common/gfx_fb.c              |   1 +
  stand/efi/loader/Makefile          |  88 ++++
  stand/efi/loader/conf.c            |   1 +
  stand/efi/loader/isoboot.c         | 420 ++++++++++++++++
@@ -42,17 +49,31 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/efi/loader/isoboot_openbsd.c | 227 +++++++++
  stand/efi/loader/isoboot_openbsd.h |  59 +++
  stand/efi/loader/isoboot_xz.h      |  68 +++
+ stand/images/Makefile              |   3 +-
  stand/libsa/Makefile               |   2 +-
  stand/libsa/dosfs.c                |  36 ++
  stand/libsa/exfat.c                | 499 +++++++++++++++++++
  stand/libsa/stand.h                |   9 +
  stand/libsa/ufs.c                  |  37 ++
  stand/lua/Makefile                 |   1 +
- stand/lua/cli.lua                  |  45 +-
- stand/lua/iso.lua                  | 139 ++++++
- stand/lua/startup.lua              |  30 ++
- 22 files changed, 5062 insertions(+), 6 deletions(-)
+ stand/lua/cli.lua                  |  49 +-
+ stand/lua/iso.lua                  | 222 +++++++++
+ stand/lua/loader.lua               |  23 +-
+ stand/lua/startup.lua              | 125 ++++-
+ 25 files changed, 5261 insertions(+), 16 deletions(-)
 
+diff --git a/stand/common/gfx_fb.c b/stand/common/gfx_fb.c
+index d2d0e7e..486f2ca 100644
+--- a/stand/common/gfx_fb.c
++++ b/stand/common/gfx_fb.c
+@@ -1830,6 +1830,7 @@ gfx_fb_text(const char *s, uint32_t x, uint32_t y, uint32_t rgb)
+ 		}
+ 	}
+ 	gfx_fb_cons_display(x, y, width, fh, buf);
++	gfx_fb_flush();
+ 	free(buf);
+ 	return (width);
+ }
 diff --git a/stand/efi/loader/Makefile b/stand/efi/loader/Makefile
 index 567c6a6..e52a5e8 100644
 --- a/stand/efi/loader/Makefile
@@ -4418,6 +4439,21 @@ index 0000000..fea7915
 +#define	get_le32(p)		le32dec(p)
 +
 +#endif /* _ISOBOOT_XZ_H_ */
+diff --git a/stand/images/Makefile b/stand/images/Makefile
+index 50b2cd7..1814a32 100644
+--- a/stand/images/Makefile
++++ b/stand/images/Makefile
+@@ -10,8 +10,9 @@ FILES+=	nextbsd-logo.png nextbsd-logo@2x.png \
+ 	nextbsd-spinner.png nextbsd-spinner@2x.png
+ # The Startup Manager (stand/lua/startup.lua): a disk, the chosen
+ # version's tile and the start button, 1x and 2x; -dark for a black
+-# boot screen.
++# boot screen.  -image is a disc image's.
+ FILES+=	nextbsd-startup-disk.png nextbsd-startup-disk@2x.png \
++	nextbsd-startup-image.png nextbsd-startup-image@2x.png \
+ 	nextbsd-startup-sel.png nextbsd-startup-sel@2x.png \
+ 	nextbsd-startup-go.png nextbsd-startup-go@2x.png \
+ 	nextbsd-startup-sel-dark.png nextbsd-startup-sel-dark@2x.png \
 diff --git a/stand/libsa/Makefile b/stand/libsa/Makefile
 index a0bc47f..64b7c4c 100644
 --- a/stand/libsa/Makefile
@@ -5068,7 +5104,7 @@ index f376661..21de95c 100644
  	gfx-beastie.lua \
  	gfx-beastiebw.lua \
 diff --git a/stand/lua/cli.lua b/stand/lua/cli.lua
-index ad1d210..5f8e276 100644
+index ad1d210..4e54943 100644
 --- a/stand/lua/cli.lua
 +++ b/stand/lua/cli.lua
 @@ -145,7 +145,13 @@ end
@@ -5085,7 +5121,7 @@ index ad1d210..5f8e276 100644
  	if #list == 0 then
  		print("No installed versions found (this isn't a ZFS install).")
  		return true
-@@ -154,24 +160,27 @@ local function nbChooseVersion()
+@@ -154,24 +160,29 @@ local function nbChooseVersion()
  	for i, v in ipairs(list) do
  		print("  " .. i .. "  " .. v.name)
  	end
@@ -5093,7 +5129,9 @@ index ad1d210..5f8e276 100644
 +	if #list == 1 and list[1].iso == nil then
  		return true
  	end
- 	printc("Number, or Return for " .. list[1].name .. ": ")
+-	printc("Number, or Return for " .. list[1].name .. ": ")
++	local usual = list[1].iso ~= nil and iso.last(list) or 1
++	printc("Number, or Return for " .. list[usual].name .. ": ")
  	while true do
  		local ch = io.getchar()
  
@@ -5107,18 +5145,19 @@ index ad1d210..5f8e276 100644
  		end
  		local n = ch - 48
 +		if ch == 13 or ch == 10 then
-+			n = 1
++			n = usual
 +		end
  		if n >= 1 and n <= #list and n <= 9 then
  			print(tostring(n))
 +			if list[n].iso ~= nil then
++				iso.remember(list[n].iso)
 +				iso.start(list[n].iso)
 +				return false
 +			end
  			if n > 1 then
  				nbStartOnce(list[n])
  			end
-@@ -205,6 +214,32 @@ cli.bootenv = function(...)
+@@ -205,6 +216,32 @@ cli.bootenv = function(...)
  	    ". Type bootenv to list them.")
  end
  
@@ -5153,10 +5192,10 @@ index ad1d210..5f8e276 100644
  function cli.boot(...)
 diff --git a/stand/lua/iso.lua b/stand/lua/iso.lua
 new file mode 100644
-index 0000000..af7cf99
+index 0000000..ae2d58b
 --- /dev/null
 +++ b/stand/lua/iso.lua
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,222 @@
 +--
 +-- SPDX-License-Identifier: BSD-2-Clause
 +--
@@ -5170,6 +5209,8 @@ index 0000000..af7cf99
 +-- is found there.  Starting one is loader.efi's isoboot command
 +-- (stand/efi/loader/isoboot.c).
 +--
++
++local core = require("core")
 +
 +local iso = {}
 +
@@ -5288,6 +5329,87 @@ index 0000000..af7cf99
 +	end
 +end
 +
++-- Whether this disk has no system of its own, only images to start, such as
++-- a stick made for them.  Never a disc: that could be one of the images.
++function iso.only()
++	if (loader.getenv("currdev") or ""):sub(1, 4) ~= "disk" then
++		return false
++	end
++	local kernel = "/boot/" .. (loader.getenv("kernel") or "kernel") ..
++	    "/kernel"
++
++	return iso.available() and #core.bootenvList() == 0 and
++	    lfs.attributes(kernel, "mode") == nil and
++	    lfs.attributes(kernel .. ".gz", "mode") == nil
++end
++
++-- The image chosen last is kept in a file, without its device, which has
++-- another name on another computer.  The loader can only write over what a
++-- file on UFS has already: whoever makes the disk makes the file, of LAST
++-- bytes, and without it nothing is remembered.
++local LAST = 512
++
++local function lastFile()
++	return loader.getenv("nextbsd_iso_last") or "/boot/isoboot.last"
++end
++
++local function path(file)
++	return file:match("^[^/:]+:(.+)$") or file
++end
++
++function iso.remember(file)
++	local name = path(file)
++
++	if #name >= LAST or
++	    lfs.attributes(lastFile(), "size") ~= LAST then
++		return
++	end
++	local f = io.open(lastFile(), "w")
++	if f ~= nil then
++		io.write(f, name .. ("\n"):rep(LAST - #name))
++		io.close(f)
++	end
++end
++
++-- Which of a list was chosen last, if it is still there.
++function iso.last(list)
++	local f = io.open(lastFile(), "r")
++
++	if f == nil then
++		return nil
++	end
++	local text = io.read(f, LAST)
++	io.close(f)
++	local name = text ~= nil and text:match("^[^\n]+")
++	for i, v in ipairs(list) do
++		if name and v.iso ~= nil and path(v.iso) == name then
++			return i
++		end
++	end
++	return nil
++end
++
++-- The image to start without asking: the one chosen last, or the only one on
++-- this disk.  nil if there are several and none was chosen, or it is gone.
++function iso.usual()
++	local here = iso.list()
++	local i = iso.last(here)
++
++	if i ~= nil then
++		return here[i]
++	end
++	if #here == 1 then
++		return here[1]
++	end
++	-- Looking at the other disks takes longer.
++	local all = iso.list(true)
++	i = iso.last(all)
++	if i ~= nil then
++		return all[i]
++	end
++	return #all == 1 and all[1] or nil
++end
++
 +-- Start one.  Returns only when it couldn't, or its boot loader was left.
 +function iso.start(file, args)
 +	if loader.command("isoboot", file, unpack(args or {})) ~= 0 then
@@ -5296,21 +5418,63 @@ index 0000000..af7cf99
 +end
 +
 +return iso
+diff --git a/stand/lua/loader.lua b/stand/lua/loader.lua
+index 2880c09..ea93542 100644
+--- a/stand/lua/loader.lua
++++ b/stand/lua/loader.lua
+@@ -127,7 +127,23 @@ local function nbStartupDelay()
+ 	return tonumber(d) or 3
+ end
+ 
+-if core.isUEFIBoot() and gfx ~= nil and gfx.fb_text ~= nil and
++-- A disk with disc images and no system starts one of those, in text mode
++-- too (startup.lua).
++local nbImages = false
++if core.isUEFIBoot() then
++	local ok, ran = pcall(function()
++		return require("startup").images()
++	end)
++	if not ok then
++		print("Startup Manager: " .. tostring(ran))
++	elseif ran then
++		nbImages = true
++		loader.setenv("autoboot_delay", "NO")
++	end
++end
++
++if not nbImages and core.isUEFIBoot() and gfx ~= nil and
++    gfx.fb_text ~= nil and
+     loader.perform("boot-video is-graphics") == 0 then
+ 	local option = loader.getenv("nextbsd_startup_manager") == "option"
+ 	local delay = nbStartupDelay()
+@@ -153,7 +169,10 @@ if color.isEnabled() then
+ end
+ try_include("local")
+ password.check()
+-if not core.isMenuSkipped() then
++if nbImages then
++	-- There is no kernel to load.
++	color.isEnabled()
++elseif not core.isMenuSkipped() then
+ 	require("menu").run()
+ else
+ 	-- Load kernel/modules before we go
 diff --git a/stand/lua/startup.lua b/stand/lua/startup.lua
-index 92b8f73..0861d35 100644
+index 92b8f73..0a562a9 100644
 --- a/stand/lua/startup.lua
 +++ b/stand/lua/startup.lua
-@@ -16,6 +16,9 @@
+@@ -16,6 +16,10 @@
  -- opens the loader prompt.  To change which version starts every time,
  -- use Installed Versions in Update.
  --
 +-- Opened to stay (Option or boot -r), it also shows the disc images it
-+-- finds (iso.lua), which start from their files.
++-- finds (iso.lua), which start from their files, with a round picture.  A
++-- disk with images and no system starts one of them: see startup.images.
 +--
  -- Drawn with the loader's framebuffer: gfx.fb_fill_rgb for the grey,
  -- PNGs from /boot/images blended with gfx.fb_putimage, and the names in
  -- the console font with gfx.fb_text, which leaves the grey behind them.
-@@ -81,6 +84,23 @@ local function versions()
+@@ -81,6 +85,23 @@ local function versions()
  	return list
  end
  
@@ -5323,7 +5487,7 @@ index 92b8f73..0861d35 100644
 +		return
 +	end
 +	local images = iso.list(true)
-+	if #images > 0 and #list == 0 then
++	if #images > 0 and #list == 0 and not iso.only() then
 +		list[1] = { name = "NextBSD" }
 +	end
 +	for _, v in ipairs(images) do
@@ -5334,7 +5498,63 @@ index 92b8f73..0861d35 100644
  -- The usual boot splash, for the moment between a choice and the
  -- kernel's first paint, as loader.lua paints it.
  local function splash()
-@@ -187,6 +207,13 @@ local function start(list, sel, flags)
+@@ -135,7 +156,8 @@ local function draw(list, sel, flags, geo)
+ 			    "nextbsd-startup-sel", s),
+ 			    x, y0, x + tw, y0 + th, 2)
+ 		end
+-		gfx.fb_putimage(image("nextbsd-startup-disk", s),
++		gfx.fb_putimage(image(list[i].iso ~= nil and
++		    "nextbsd-startup-image" or "nextbsd-startup-disk", s),
+ 		    x + (tw - d) // 2, y0 + 10 * s,
+ 		    x + (tw - d) // 2 + d, y0 + 10 * s + d, 2)
+ 		if #name > room then
+@@ -154,11 +176,22 @@ local function draw(list, sel, flags, geo)
+ 	local v, sg = "V Verbose", "S Single-user"
+ 	local ow = (#v + 4 + #sg) * fw
+ 	local ox = w // 2 - ow // 2
+-	text(v, ox, oy, flags.v and ON or OFF)
+-	text(sg, ox + (#v + 4) * fw, oy, flags.s and ON or OFF)
+ 
+ 	geo.count_y = oy + fh * 2
+ 	local hy = geo.count_y + fh * 2
++	if geo.only then
++		-- Images alone: the options are not for them.
++		geo.count_y = oy
++		centred("Left and right choose.  Return starts it, now and " ..
++		    "from then on.", w // 2, hy, HINT, fw)
++		centred("Hold Option or Space at the start to choose again.",
++		    w // 2, hy + fh + 4 * s, HINT, fw)
++		centred("Esc opens the loader prompt.", w // 2,
++		    hy + 2 * (fh + 4 * s), HINT, fw)
++		return
++	end
++	text(v, ox, oy, flags.v and ON or OFF)
++	text(sg, ox + (#v + 4) * fw, oy, flags.s and ON or OFF)
+ 	centred("Left and right choose.  Return starts it this once.",
+ 	    w // 2, hy, HINT, fw)
+ 	centred("V and S add options.  Esc opens the loader prompt.",
+@@ -168,8 +201,9 @@ local function draw(list, sel, flags, geo)
+ 	    HINT, fw)
+ end
+ 
+--- The countdown line, redrawn on its own each second.
+-local function count(geo, name, secs)
++-- The countdown line, redrawn on its own each second.  Without a count it
++-- has an image's whole name, which its tile often has no room for.
++local function count(geo, name, secs, image)
+ 	local r, g, b = rgb(BG)
+ 
+ 	gfx.fb_fill_rgb(r, g, b, 0, geo.count_y, geo.w, geo.count_y + geo.fh)
+@@ -178,6 +212,8 @@ local function count(geo, name, secs)
+ 		    (secs == 1 and " second" or " seconds") ..
+ 		    ".  Press any key to choose.", geo.w // 2, geo.count_y,
+ 		    NAME, geo.fw)
++	elseif image then
++		centred(name, geo.w // 2, geo.count_y, NAME, geo.fw)
+ 	end
+ end
+ 
+@@ -187,6 +223,14 @@ local function start(list, sel, flags)
  	local v = list[sel]
  	local args = ""
  
@@ -5342,13 +5562,14 @@ index 92b8f73..0861d35 100644
 +		-- Reading it shows its progress, and it has its own menus.
 +		loader.perform("boot-video text")
 +		require("screen").clear()
++		require("iso").remember(v.iso)
 +		require("iso").start(v.iso)
 +		return
 +	end
  	if sel ~= 1 then
  		loader.setenv("vfs.root.mountfrom", v.be)
  		loader.setenv("currdev", v.be .. ":")
-@@ -269,6 +296,9 @@ function startup.run(secs)
+@@ -269,6 +313,9 @@ function startup.run(secs)
  		return false
  	end
  	local list = versions()
@@ -5358,6 +5579,93 @@ index 92b8f73..0861d35 100644
  	if #list == 0 then
  		return false
  	end
+@@ -286,6 +333,10 @@ function startup.run(secs)
+ 		DARK = r + g + b < 3 * 0x40
+ 	end
+ 	local sel, flags = 1, { v = false, s = false }
++	if secs == nil and list[1].iso ~= nil then
++		geo.only = true
++		sel = require("iso").last(list) or 1
++	end
+ 	local dirty = true
+ 	local left = secs
+ 	local ticks = 0
+@@ -293,7 +344,7 @@ function startup.run(secs)
+ 	while true do
+ 		if dirty then
+ 			draw(list, sel, flags, geo)
+-			count(geo, list[sel].name, left)
++			count(geo, list[sel].name, left, list[sel].iso ~= nil)
+ 			dirty = false
+ 		end
+ 		local k = key()
+@@ -342,4 +393,66 @@ function startup.run(secs)
+ 	end
+ end
+ 
++-- Whether a key is held: "esc", or true.  Its repeats are read until it is
++-- let go, so that they don't choose anything.
++local function held()
++	local found, quiet = nil, 0
++
++	for _ = 1, 150 do
++		local k = key()
++
++		if k ~= nil then
++			found = found == "esc" and found or k
++			quiet = 0
++		else
++			quiet = quiet + 1
++			if quiet >= 15 then
++				break
++			end
++			loader.delay(20000)
++		end
++	end
++	return found
++end
++
++-- A disk with images and no system: start the only image there is, or the
++-- one chosen last.  Show them all if there are several and none was chosen,
++-- or it is gone, or a key is held.  Returns false if this isn't such a disk,
++-- true for the loader prompt.
++function startup.images()
++	local iso = require("iso")
++
++	if not iso.only() then
++		return false
++	end
++	loader.perform("boot-video keyboard")
++	local k = held()
++	if loader.getenv("nextbsd_startup_manager") == "option" then
++		k = k or "option"
++	end
++	if k == "esc" then
++		loader.perform("boot-video text")
++		return true
++	end
++	local v = nil
++	if k == nil then
++		v = iso.usual()
++	end
++	if v ~= nil then
++		loader.perform("boot-video text")
++		require("screen").clear()
++		iso.start(v.iso)
++		-- It didn't start: stay at the prompt with the message.
++		return true
++	end
++	if #iso.list(true) == 0 then
++		loader.perform("boot-video text")
++		print("No disc images (.iso, .img) found in " .. iso.path() ..
++		    " or on another disk.")
++		return true
++	end
++	require("cli").boot("boot", "-r")
++	return true
++end
++
+ return startup
 -- 
 2.51.0
 
