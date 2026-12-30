@@ -15,6 +15,9 @@ changed on the way so that its kernel finds the disc in the file: an /init
 added to a Linux initial RAM disk, a GEOM module for FreeBSD and NextBSD,
 commands in NetBSD's memory disk, and code in OpenBSD's kernel.
 
+The partition the file is on stays usable from the running system: on Linux
+as a loop device, because the partition itself is replaced by the image.
+
 New: the isoboot command, stand/lua/iso.lua, which finds the images for it
 and for the Startup Manager, and exFAT (read-only) in libsa.
 
@@ -28,27 +31,27 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
 ---
  stand/efi/loader/Makefile          |  88 ++++
  stand/efi/loader/conf.c            |   1 +
- stand/efi/loader/isoboot.c         | 420 +++++++++++++++++++
+ stand/efi/loader/isoboot.c         | 420 ++++++++++++++++
  stand/efi/loader/isoboot.h         |  67 +++
- stand/efi/loader/isoboot_bsd.c     | 471 +++++++++++++++++++++
- stand/efi/loader/isoboot_disc.c    | 743 +++++++++++++++++++++++++++++++++
- stand/efi/loader/isoboot_disc.h    | 122 ++++++
- stand/efi/loader/isoboot_freebsd.c | 308 ++++++++++++++
- stand/efi/loader/isoboot_initrd.c  | 733 +++++++++++++++++++++++++++++++++
- stand/efi/loader/isoboot_linux.c   | 818 +++++++++++++++++++++++++++++++++++++
- stand/efi/loader/isoboot_openbsd.c | 227 ++++++++++
+ stand/efi/loader/isoboot_bsd.c     | 471 ++++++++++++++++++
+ stand/efi/loader/isoboot_disc.c    | 743 ++++++++++++++++++++++++++++
+ stand/efi/loader/isoboot_disc.h    | 122 +++++
+ stand/efi/loader/isoboot_freebsd.c | 308 ++++++++++++
+ stand/efi/loader/isoboot_initrd.c  | 733 ++++++++++++++++++++++++++++
+ stand/efi/loader/isoboot_linux.c   | 963 +++++++++++++++++++++++++++++++++++++
+ stand/efi/loader/isoboot_openbsd.c | 227 +++++++++
  stand/efi/loader/isoboot_openbsd.h |  59 +++
  stand/efi/loader/isoboot_xz.h      |  68 +++
  stand/libsa/Makefile               |   2 +-
  stand/libsa/dosfs.c                |  36 ++
- stand/libsa/exfat.c                | 499 ++++++++++++++++++++++
+ stand/libsa/exfat.c                | 499 +++++++++++++++++++
  stand/libsa/stand.h                |   9 +
  stand/libsa/ufs.c                  |  37 ++
  stand/lua/Makefile                 |   1 +
  stand/lua/cli.lua                  |  45 +-
- stand/lua/iso.lua                  | 139 +++++++
+ stand/lua/iso.lua                  | 139 ++++++
  stand/lua/startup.lua              |  30 ++
- 22 files changed, 4917 insertions(+), 6 deletions(-)
+ 22 files changed, 5062 insertions(+), 6 deletions(-)
 
 diff --git a/stand/efi/loader/Makefile b/stand/efi/loader/Makefile
 index 567c6a6..e52a5e8 100644
@@ -3076,10 +3079,10 @@ index 0000000..f76e9c1
 +}
 diff --git a/stand/efi/loader/isoboot_linux.c b/stand/efi/loader/isoboot_linux.c
 new file mode 100644
-index 0000000..4825a8b
+index 0000000..6aea22a
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_linux.c
-@@ -0,0 +1,818 @@
+@@ -0,0 +1,963 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -3126,6 +3129,12 @@ index 0000000..4825a8b
 + *   there.  The scripts of Debian's live-boot and Ubuntu's casper look for
 + *   their disc on every disk but those of device-mapper, which is changed
 + *   in the initial RAM file system.
++ *
++ * Either way the partition the file is in can't be mounted any more: it is
++ * gone, or the disk is device-mapper's.  So it is there a second time, as a
++ * loop device on that part of the disk, which claims nothing.  It can be
++ * written to, as the partition could; the file the system runs from has to
++ * stay where it is, which is up to the user.
 + *
 + * It has no library and no headers but the loader's own: the system calls
 + * and structures are Linux's stable user interface.
@@ -3214,7 +3223,38 @@ index 0000000..4825a8b
 +
 +/* linux/loop.h */
 +#define	LOOP_SET_FD		0x4C00
++#define	LOOP_CLR_FD		0x4C01
++#define	LOOP_SET_STATUS64	0x4C04
++#define	LOOP_CONFIGURE		0x4C0A
++#define	LOOP_CTL_ADD		0x4C80
 +#define	LOOP_CTL_GET_FREE	0x4C82
++#define	LO_FLAGS_READ_ONLY	1
++struct loop_info64 {
++	u64		device;
++	u64		inode;
++	u64		rdevice;
++	u64		offset;
++	u64		sizelimit;
++	u32		number;
++	u32		encrypt_type;
++	u32		encrypt_key_size;
++	u32		flags;
++	u8		file_name[64];
++	u8		crypt_name[64];
++	u8		encrypt_key[32];
++	u64		init[2];
++};
++struct loop_config {
++	u32			fd;
++	u32			block_size;
++	struct loop_info64	info;
++	u64			reserved[8];
++};
++/*
++ * The first number to try for the partition's loop device: some systems
++ * count on the low ones being theirs.
++ */
++#define	LOOP_FIRST		64
 +
 +/* linux/blkpg.h */
 +#define	BLKROSET		0x125d
@@ -3297,6 +3337,7 @@ index 0000000..4825a8b
 +} dm;
 +static u8 probe[ISOBOOT_PROBE_LEN] __attribute__((__aligned__(4096)));
 +static struct part parts[MAXPARTS];
++static struct part home;		/* the one the file is in */
 +
 +/* The compiler may call these. */
 +void *
@@ -3510,6 +3551,38 @@ index 0000000..4825a8b
 +	return (0);
 +}
 +
++/* The disk's partitions, as the kernel has them now; returns how many. */
++static int
++get_parts(const char *disk)
++{
++	struct partarg a = { disk, 0 };
++	char path[512];
++
++	put(put(path, "/sys/block/"), disk);
++	(void)each(path, one_part, &a);
++	return (a.n);
++}
++
++/* Remember which partition the file is in; none is the whole disk. */
++static void
++find_home(const char *disk)
++{
++	u64 at = 0;
++	u32 k;
++	int i, n;
++
++	for (k = 0; k < map.m.nextents; k++)
++		if (map.m.ext[k].off != ISOBOOT_HOLE) {
++			at = map.m.ext[k].off / 512;
++			break;
++		}
++	n = get_parts(disk);
++	for (i = 0; i < n; i++)
++		if (parts[i].start <= at &&
++		    at - parts[i].start < parts[i].size)
++			home = parts[i];
++}
++
 +static long
 +blkpg(int fd, int op, int pno, u64 start, u64 length)
 +{
@@ -3535,20 +3608,16 @@ index 0000000..4825a8b
 +static long
 +attach_partition(int fd, const char *disk)
 +{
-+	struct partarg a;
 +	char path[512], *p;
 +	u64 start = map.m.ext[0].off / 512, size = map.m.size / 512;
 +	long rc;
-+	int i, last, pno, ro = 1, tries;
++	int i, last, n, pno, ro = 1, tries;
 +
 +	for (tries = 0; tries < 300; tries++, msleep(100)) {
-+		put(put(path, "/sys/block/"), disk);
-+		a.disk = disk;
-+		a.n = 0;
-+		(void)each(path, one_part, &a);
++		n = get_parts(disk);
 +		pno = last = 0;
 +		rc = 0;
-+		for (i = 0; i < a.n && rc == 0; i++) {
++		for (i = 0; i < n && rc == 0; i++) {
 +			if (parts[i].pno > last)
 +				last = parts[i].pno;
 +			if (parts[i].start >= start + size ||
@@ -3692,6 +3761,82 @@ index 0000000..4825a8b
 +	return (0);
 +}
 +
++/*
++ * The partition the file is in, or the disk if it has none, as a loop
++ * device: for writing too, unless the disk itself can only be read.
++ */
++static void
++attach_home(const char *disk, char **envp)
++{
++	struct loop_config c;
++	char path[64];
++	long rc = -1;
++	int ctl, fd, lo, n, tries;
++
++	/*
++	 * With device-mapper the partition is still listed, though nobody can
++	 * open it: only the loop device is to have its label.
++	 */
++	if (map.m.nextents > 1 && home.pno != 0 &&
++	    (fd = openat(disk, O_RDONLY)) >= 0) {
++		for (tries = 0; tries < 50; tries++, msleep(100))
++			if (blkpg(fd, BLKPG_DEL_PARTITION, home.pno, 0, 0) !=
++			    -EBUSY)
++				break;
++		closefd(fd);
++	}
++
++	for (tries = 0; ; tries++) {
++		if ((ctl = openat("/dev/loop-control", O_RDWR)) >= 0)
++			break;
++		if (tries == 100) {
++			say("no loop device for the file's partition", "",
++			    ctl);
++			return;
++		}
++		modprobe("loop", envp);
++		msleep(200);
++	}
++	memset(&c, 0, sizeof(c));
++	if ((fd = openat(disk, O_RDWR)) < 0) {
++		fd = openat(disk, O_RDONLY);
++		c.info.flags = LO_FLAGS_READ_ONLY;
++	}
++	c.fd = fd;
++	c.info.offset = home.start * 512;
++	c.info.sizelimit = home.size * 512;
++	put((char *)c.info.file_name, "nbiso-files");
++	for (n = LOOP_FIRST; rc < 0 && n < LOOP_FIRST + 16; n++) {
++		/* That it is there already is fine, if nobody uses it. */
++		rc = sys(SYS_ioctl, ctl, LOOP_CTL_ADD, n, 0, 0);
++		if (rc < 0 && rc != -EEXIST)
++			continue;
++		putn(put(path, "/dev/loop"), n);
++		rc = -1;
++		for (tries = 0; tries < 50; tries++, msleep(20))
++			if ((lo = openat(path, O_RDWR)) >= 0)
++				break;
++		if (lo < 0)
++			continue;
++		rc = sys(SYS_ioctl, lo, LOOP_CONFIGURE, (long)&c, 0, 0);
++		if (rc < 0 && rc != -EBUSY) {
++			/* Before Linux 5.8, in two steps. */
++			rc = sys(SYS_ioctl, lo, LOOP_SET_FD, fd, 0, 0);
++			if (rc == 0 && (rc = sys(SYS_ioctl, lo,
++			    LOOP_SET_STATUS64, (long)&c.info, 0, 0)) < 0)
++				(void)sys(SYS_ioctl, lo, LOOP_CLR_FD, 0, 0,
++				    0);
++		}
++		closefd(lo);
++	}
++	closefd(fd);
++	closefd(ctl);
++	if (rc < 0)
++		say("no loop device for the file's partition", "", rc);
++	else
++		say("the partition the disc's file is in is ", path, 0);
++}
++
 +static void
 +dm_header(u32 size, u32 flags)
 +{
@@ -3788,6 +3933,7 @@ index 0000000..4825a8b
 +		return (0);
 +	}
 +	say("found the image on ", name, 0);
++	find_home(name);
 +	for (i = 0; i < map.m.nextents; i++)
 +		if (map.m.ext[i].off == ISOBOOT_HOLE && zeros == 0 &&
 +		    (zeros = zero_device(arg)) == 0) {
@@ -3802,6 +3948,8 @@ index 0000000..4825a8b
 +		rc = attach_mapper(devno(name), zeros, arg);
 +	if (rc < 0)
 +		say("can't make the disc's device from ", name, rc);
++	else
++		attach_home(path, arg);
 +	return (1);
 +}
 +

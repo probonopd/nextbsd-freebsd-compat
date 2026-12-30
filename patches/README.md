@@ -416,6 +416,22 @@ zeros. So NetBSD and OpenBSD images have to be on FAT or exFAT, and a Linux
 image needs device-mapper in its initial RAM disk, which Debian, Devuan and
 Arch have and Alpine doesn't.
 
+The partition the file is on can be used from the running system, for
+writing too:
+
+- **Linux:** it is `/dev/loop64`, a loop device over that part of the disk,
+  because the partition itself is replaced by the image, or is
+  device-mapper's. It has the partition's label and UUID. The next free
+  number is used if 64 is taken; `dmesg | grep nbiso` names it. Linux
+  kernels are often built to only read UFS, as Devuan's is
+  (`mount -t ufs -o ro,ufstype=ufs2`); to write from there the partition
+  has to be FAT or exFAT.
+- **FreeBSD, NextBSD:** the partition itself, for example `/dev/da0p1`.
+- **NetBSD, OpenBSD:** not checked yet.
+
+Nothing stops the running image from being deleted, moved or written over
+there, which takes the system's disc away from it.
+
 For a system that isn't in the table, `isoboot` says that it may not find
 its disc, and starts it. **Windows** installers are such a case, and don't
 work. FreeBSD 13 and 16 aren't handled because the module is built for the
