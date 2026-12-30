@@ -409,13 +409,14 @@ The choice is kept in `/boot/isoboot.last` (`nextbsd_iso_last`), a file of
 512 bytes that whoever makes the disk has to put there, on UFS: the loader
 can write over a file, but not make one. Without it nothing is remembered.
 
-`scripts/make-iso-stick.sh` makes such a USB stick on NextBSD, with the
-newest gershwin-on-nextbsd dev image or a given one. It erases the stick:
+`scripts/make-iso-disk.sh` makes such a disk on NextBSD, on a USB stick, an
+SSD or any other disk that isn't in use, with the newest gershwin-on-nextbsd
+dev image or a given one. It erases the whole disk:
 
 ```sh
-fetch https://raw.githubusercontent.com/probonopd/nextbsd-freebsd-compat/claude/loving-euler-rtoisc/scripts/make-iso-stick.sh
-sudo sh make-iso-stick.sh        # lists the USB disks
-sudo sh make-iso-stick.sh da0    # asks, then erases da0
+fetch https://raw.githubusercontent.com/probonopd/nextbsd-freebsd-compat/claude/loving-euler-rtoisc/scripts/make-iso-disk.sh
+sudo sh make-iso-disk.sh        # lists the disks
+sudo sh make-iso-disk.sh da0    # asks, then erases da0
 ```
 
 How it works: `loader.efi` publishes an EFI block device that reads the

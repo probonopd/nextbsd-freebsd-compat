@@ -1,11 +1,12 @@
 #!/bin/sh
-# make-iso-stick.sh -- a USB stick that starts disc images from their files.
+# make-iso-disk.sh -- a disk that starts disc images from their files: a USB
+# stick, an SSD, any whole disk that isn't in use.
 # Runs on NextBSD, as root:
 #
-#   make-iso-stick.sh                     list the disks
-#   make-iso-stick.sh [-y] da0 [image]    ERASE da0 and make the stick
+#   make-iso-disk.sh                     list the disks
+#   make-iso-disk.sh [-y] da0 [image]    ERASE da0 and set it up
 #
-# The stick gets an EFI partition with the boot loader that has isoboot
+# The disk gets an EFI partition with the boot loader that has isoboot
 # (patches/README.md, 0031), and a UFS partition with the loader's own files
 # and one image in /Local/Library/Boot/Images.  The image is a file or a URL;
 # without one it is the newest gershwin-on-nextbsd dev image.  More images can
@@ -20,10 +21,12 @@ RELEASE=https://api.github.com/repos/gershwin-desktop/gershwin-desktop/releases/
 IMAGES=/Local/Library/Boot/Images
 # Not 64: there newfs_msdos -c 1 makes the FAT two entries too short.
 ESP_MB=100
+# FAT32 needs 65525 clusters, which have at least 4096 bytes on some disks.
+ESP_MB_4K=300
 PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export PATH
 
-die() { echo "make-iso-stick: $*" >&2; exit 1; }
+die() { echo "make-iso-disk: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
 
 # A file or URL $1 to the file $2.
@@ -77,11 +80,16 @@ attach() {
 	done
 }
 
+# The disks that can be written to: no CDs, no boot areas of eMMC.
+disks() {
+	sysctl -n kern.disks | tr ' ' '\n' | grep -vE '^cd[0-9]|boot|rpmb' | sort
+}
+
 usage() {
 	echo "usage: ${0##*/} [-y] disk [image file or URL]" >&2
 	echo "Disks:" >&2
-	for d in $(sysctl -n kern.disks | tr ' ' '\n' | sort); do
-		case $d in da[0-9]*) describe "$d" >&2 ;; esac
+	for d in $(disks); do
+		describe "$d" >&2
 	done
 	exit 1
 }
@@ -106,15 +114,11 @@ IMAGE=${2:-}
 [ "$(id -u)" = 0 ] || die "run this as root"
 [ "$(uname -s)" = NextBSD ] || [ "$(uname -s)" = FreeBSD ] ||
     die "this needs NextBSD"
-case $DISK in
-da*[!0-9]*|da) die "$DISK is not a whole USB disk (da0, da1, ...)" ;;
-da[0-9]*) ;;
-*) die "$DISK is not a USB disk (da0, da1, ...)" ;;
-esac
-[ -c "/dev/$DISK" ] || die "there is no /dev/$DISK"
+disks | grep -qxF -- "$DISK" ||
+    die "$DISK is not a whole disk; run this without arguments to list them"
 
-# Never the disk the system is running from: its disc image, a partition
-# mounted for the system, or swap.
+# Never a disk in use: the running system's disc image, a partition mounted
+# for the system, swap, or part of a ZFS pool.
 providers "$DISK" | grep -qx nbiso &&
     die "the running system's image is on $DISK"
 mounted "$DISK" | while IFS='	' read -r dev at; do
@@ -124,10 +128,12 @@ mounted "$DISK" | while IFS='	' read -r dev at; do
 	esac
 done || exit 1
 for p in $(providers "$DISK"); do
-	swapinfo 2>/dev/null | grep -q "^/dev/$p " && die "$p is swap space"
+	! swapinfo 2>/dev/null | grep -q "^/dev/$p " || die "$p is swap space"
+	! zpool status -P 2>/dev/null | awk '{ print $1 }' |
+	    grep -qxF "/dev/$p" || die "$p is part of a ZFS pool in use"
 done
 
-TMP=$(mktemp -d /tmp/iso-stick.XXXXXX)
+TMP=$(mktemp -d /tmp/iso-disk.XXXXXX)
 finish() {
 	rc=$?
 	trap - EXIT
@@ -170,6 +176,7 @@ http://*|https://*) SIZE=$(fetch -s "$IMAGE") ;;
 esac
 case $SIZE in ''|*[!0-9]*) die "can't get the size of $IMAGE" ;; esac
 HAVE=$(diskinfo "/dev/$DISK" | awk '{ print $3 }')
+[ "$(diskinfo "/dev/$DISK" | awk '{ print $2 }')" = 512 ] || ESP_MB=$ESP_MB_4K
 # UFS keeps 8% free, and has its own tables.
 [ "$HAVE" -gt $((SIZE / 100 * 115 + (ESP_MB + 64) * 1048576)) ] ||
     die "$DISK is too small for $IMAGE"
@@ -184,6 +191,7 @@ tar -xOzf "$TMP/loader.tgz" boot/lua/iso.lua 2>/dev/null |
 echo
 describe "$DISK"
 echo "  image: $IMAGE"
+gpart show -p "$DISK" 2>/dev/null || echo "  (no partitions)"
 echo
 if [ -z "$YES" ]; then
 	printf 'EVERYTHING on %s will be erased. Type "erase %s" to go on: ' \
@@ -212,7 +220,7 @@ say "installing the loader"
 attach "${DISK}p2" ufs
 UFS=$MNT
 tar -C "$UFS" -xzf "$TMP/loader.tgz"
-# There is no system on the stick, only images, so the loader starts one of
+# There is no system on the disk, only images, so the loader starts one of
 # them.  It keeps the last choice in this file, whose size it can't change.
 dd if=/dev/zero bs=512 count=1 2>/dev/null | tr '\0' '\n' \
     > "$UFS/boot/isoboot.last"
@@ -232,10 +240,10 @@ mkdir -p "$UFS$IMAGES"
 get "$IMAGE" "$UFS$IMAGES/$NAME"
 sync
 [ "$(stat -f %z "$UFS$IMAGES/$NAME")" = "$SIZE" ] ||
-    die "the image on the stick is incomplete"
+    die "the image on the disk is incomplete"
 
 release
 fsck_ffs -n "/dev/${DISK}p2" >/dev/null || die "the UFS partition has errors"
-say "done. Start the computer from the stick (UEFI): the image starts by itself."
+say "done. Start the computer from $DISK (UEFI): the image starts by itself."
 echo "    With more images in $IMAGES it asks which one, and"
 echo "    remembers it.  Hold Option (Alt) or Space at the start to choose again."
