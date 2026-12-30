@@ -375,3 +375,61 @@ Software.app's catalog asks for `libcurl libarchive` and linked without
 `libarchive.pc` in upstream's form, with the version from `archive.h` and
 `Libs.private` from `LIBADD`, and installs it through `PCFILES` as `libz.pc`
 is.
+
+## `0031`: starting disc images from their files
+
+`isoboot` starts an installer or live image from its `.iso` file, as
+[Ventoy](https://www.ventoy.net) does: the file stays where it is, nothing
+is unpacked or written, and the image is not loaded into memory. The code is
+new and BSD-2-Clause; none of it is Ventoy's (GPL).
+
+- **Where to put images:** `/Local/Library/Boot/Images`,
+  `/System/Library/Boot/Images`, `/isos` or `/boot/isos`, on any partition
+  of any disk, or a partition's top directory. If `/Local` or `/System` is a
+  partition of its own, that is `/Library/Boot/Images` on it.
+  `nextbsd_iso_path` in loader.conf replaces the list (`;` between
+  directories, which can name a device: `disk1p1:/images`).
+- **File systems:** FAT, exFAT (new in the loader, read-only) and UFS. The
+  image's kernel is told which sectors the file has, and that isn't possible
+  for a file on ZFS or a server; `isoboot` says so.
+- **At the prompt:** `isoboot` lists what it found, `isoboot name.iso
+  [argument ...]` starts one. The Startup Manager opened with Option or
+  `boot -r` (`0022`) shows them after the installed versions; the timed one
+  doesn't look for them.
+
+How it works: `loader.efi` publishes an EFI block device that reads the
+file's sectors, and starts the image's own `\EFI\BOOT\BOOT<arch>.EFI` from
+it with `LoadImage`, so Secure Boot checks it as on a real disc. That ends
+when the image's kernel starts. For the kernel to find its disc, what the
+image's boot loader reads is changed on the way; the file is not:
+
+| Image | What is added | File in pieces |
+| --- | --- | --- |
+| Linux | A small `/init` at the end of the initial RAM disk. It finds the disk, makes a partition (or a device-mapper device, if the file is in pieces) of the file, and runs the image's own `/init` | yes |
+| FreeBSD 14 and 15, NextBSD 27 | A GEOM module, `nbiso`, and the map, loaded by the image's loader | yes |
+| NetBSD | Commands at the start of `/etc/rc` in its memory disk, which make a wedge of the file | no |
+| OpenBSD (amd64) | Code in `/bsd`, in the place of `nfs_boot_init`, which makes the file partition `a` of the disk | no |
+| Programs that need no disc (memtest86+) | Nothing | yes |
+
+On UFS a large file is always in pieces, and `cp` leaves holes in it for
+zeros. So NetBSD and OpenBSD images have to be on FAT or exFAT, and a Linux
+image needs device-mapper in its initial RAM disk, which Debian, Devuan and
+Arch have and Alpine doesn't.
+
+For a system that isn't in the table, `isoboot` says that it may not find
+its disc, and starts it. **Windows** installers are such a case, and don't
+work. FreeBSD 13 and 16 aren't handled because the module is built for the
+layout of FreeBSD 14 and 15's kernel structures. BIOS boot isn't handled:
+it is a `loader.efi` command.
+
+| File | |
+| --- | --- |
+| `isoboot.c` | the command, and the EFI device |
+| `isoboot_disc.c` | the file's place on the disk, and the changes to it |
+| `isoboot_initrd.c`, `isoboot_linux.c` | Linux: the initial RAM disk, and the added `/init` |
+| `isoboot_bsd.c`, `isoboot_freebsd.c`, `isoboot_openbsd.c` | the BSDs: the changes, the GEOM module, and the code for OpenBSD's kernel |
+| `stand/libsa/exfat.c` | exFAT |
+| `stand/lua/iso.lua` | finding images |
+
+The Linux program, the module and the OpenBSD code are built with the
+loader, for amd64 and arm64 (OpenBSD: amd64), and are part of `loader.efi`.

@@ -26,29 +26,29 @@ Carried out-of-tree for NextBSD.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
 ---
- stand/efi/loader/Makefile          |  88 +++++
+ stand/efi/loader/Makefile          |  88 ++++
  stand/efi/loader/conf.c            |   1 +
- stand/efi/loader/isoboot.c         | 420 +++++++++++++++++++++
- stand/efi/loader/isoboot.h         |  64 ++++
- stand/efi/loader/isoboot_bsd.c     | 471 +++++++++++++++++++++++
- stand/efi/loader/isoboot_disc.c    | 739 +++++++++++++++++++++++++++++++++++++
+ stand/efi/loader/isoboot.c         | 420 +++++++++++++++++++
+ stand/efi/loader/isoboot.h         |  67 +++
+ stand/efi/loader/isoboot_bsd.c     | 471 +++++++++++++++++++++
+ stand/efi/loader/isoboot_disc.c    | 743 +++++++++++++++++++++++++++++++++
  stand/efi/loader/isoboot_disc.h    | 122 ++++++
- stand/efi/loader/isoboot_freebsd.c | 284 ++++++++++++++
- stand/efi/loader/isoboot_initrd.c  | 733 ++++++++++++++++++++++++++++++++++++
- stand/efi/loader/isoboot_linux.c   | 715 +++++++++++++++++++++++++++++++++++
- stand/efi/loader/isoboot_openbsd.c | 227 ++++++++++++
+ stand/efi/loader/isoboot_freebsd.c | 308 ++++++++++++++
+ stand/efi/loader/isoboot_initrd.c  | 733 +++++++++++++++++++++++++++++++++
+ stand/efi/loader/isoboot_linux.c   | 818 +++++++++++++++++++++++++++++++++++++
+ stand/efi/loader/isoboot_openbsd.c | 227 ++++++++++
  stand/efi/loader/isoboot_openbsd.h |  59 +++
- stand/efi/loader/isoboot_xz.h      |  68 ++++
+ stand/efi/loader/isoboot_xz.h      |  68 +++
  stand/libsa/Makefile               |   2 +-
  stand/libsa/dosfs.c                |  36 ++
- stand/libsa/exfat.c                | 499 +++++++++++++++++++++++++
+ stand/libsa/exfat.c                | 499 ++++++++++++++++++++++
  stand/libsa/stand.h                |   9 +
- stand/libsa/ufs.c                  |  36 ++
+ stand/libsa/ufs.c                  |  37 ++
  stand/lua/Makefile                 |   1 +
- stand/lua/cli.lua                  |  45 ++-
- stand/lua/iso.lua                  | 137 +++++++
+ stand/lua/cli.lua                  |  45 +-
+ stand/lua/iso.lua                  | 139 +++++++
  stand/lua/startup.lua              |  30 ++
- 22 files changed, 4780 insertions(+), 6 deletions(-)
+ 22 files changed, 4917 insertions(+), 6 deletions(-)
 
 diff --git a/stand/efi/loader/Makefile b/stand/efi/loader/Makefile
 index 567c6a6..e52a5e8 100644
@@ -596,10 +596,10 @@ index 0000000..da5cd00
 +}
 diff --git a/stand/efi/loader/isoboot.h b/stand/efi/loader/isoboot.h
 new file mode 100644
-index 0000000..8275d72
+index 0000000..b6f8b2f
 --- /dev/null
 +++ b/stand/efi/loader/isoboot.h
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,67 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -645,6 +645,9 @@ index 0000000..8275d72
 +#define	ISOBOOT_ORIG		"init.nbiso"	/* the image's own init */
 +#define	ISOBOOT_MAP		".nbiso"
 +#define	ISOBOOT_MAP_TYPE	"nbiso_map"	/* for FreeBSD's preload_* */
++
++/* For what the file system has no blocks for, as it is all zeros. */
++#define	ISOBOOT_HOLE		(~0ULL)
 +
 +struct isoboot_extent {
 +	unsigned long long	off;	/* bytes from the start of the disk */
@@ -1143,10 +1146,10 @@ index 0000000..84e16c3
 +}
 diff --git a/stand/efi/loader/isoboot_disc.c b/stand/efi/loader/isoboot_disc.c
 new file mode 100644
-index 0000000..bdaaaa0
+index 0000000..df51490
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_disc.c
-@@ -0,0 +1,739 @@
+@@ -0,0 +1,743 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -1298,7 +1301,9 @@ index 0000000..bdaaaa0
 +			continue;
 +		}
 +		n = MIN(len, m->ext[i].len - at);
-+		if ((rc = raw_read(d, m->ext[i].off + at, p, n)) != 0)
++		if (m->ext[i].off == ISOBOOT_HOLE)
++			memset(p, 0, n);
++		else if ((rc = raw_read(d, m->ext[i].off + at, p, n)) != 0)
 +			return (rc);
 +		p += n;
 +		len -= n;
@@ -1395,10 +1400,12 @@ index 0000000..bdaaaa0
 +	struct mapping *m = arg;
 +	struct isoboot_extent *e;
 +
-+	off += m->base;
++	if (off != ISOBOOT_HOLE)
++		off += m->base;
 +	m->total += len;
 +	e = &m->map->ext[m->map->nextents];
-+	if (m->map->nextents > 0 && e[-1].off + e[-1].len == off) {
++	if (m->map->nextents > 0 && (e[-1].off == ISOBOOT_HOLE ?
++	    off == ISOBOOT_HOLE : off == e[-1].off + e[-1].len)) {
 +		e[-1].len += len;
 +		return (0);
 +	}
@@ -2016,10 +2023,10 @@ index 0000000..77b2518
 +#endif /* _ISOBOOT_DISC_H_ */
 diff --git a/stand/efi/loader/isoboot_freebsd.c b/stand/efi/loader/isoboot_freebsd.c
 new file mode 100644
-index 0000000..ced19c0
+index 0000000..4981c18
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_freebsd.c
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,308 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -2076,7 +2083,7 @@ index 0000000..ced19c0
 +#define	SECTOR	2048
 +
 +static const struct isoboot_map *nbiso_map;
-+static bool nbiso_found;
++static bool nbiso_found, nbiso_holes;
 +
 +/* The piece that has a byte of the image: they are few, usually one. */
 +static u_int
@@ -2095,7 +2102,7 @@ index 0000000..ced19c0
 +static void
 +nbiso_start(struct bio *bp)
 +{
-+	struct bio_queue_head queue;
++	struct bio_queue_head queue, zeros;
 +	struct g_consumer *cp;
 +	struct bio *cbp;
 +	off_t done, len, off;
@@ -2109,6 +2116,7 @@ index 0000000..ced19c0
 +		g_io_deliver(bp, EOPNOTSUPP);
 +		return;
 +	}
++	bioq_init(&zeros);
 +	cp = LIST_FIRST(&bp->bio_to->geom->consumer);
 +	if (cp == NULL) {
 +		g_io_deliver(bp, ENXIO);
@@ -2122,6 +2130,8 @@ index 0000000..ced19c0
 +		cbp = g_clone_bio(bp);
 +		if (cbp == NULL) {
 +			while ((cbp = bioq_takefirst(&queue)) != NULL)
++				g_destroy_bio(cbp);
++			while ((cbp = bioq_takefirst(&zeros)) != NULL)
 +				g_destroy_bio(cbp);
 +			g_io_deliver(bp, ENOMEM);
 +			return;
@@ -2141,7 +2151,18 @@ index 0000000..ced19c0
 +		} else
 +			cbp->bio_data += done;
 +		cbp->bio_to = cp->provider;
-+		bioq_insert_tail(&queue, cbp);
++		bioq_insert_tail(nbiso_map->ext[i].off == ISOBOOT_HOLE ?
++		    &zeros : &queue, cbp);
++	}
++	/*
++	 * g_std_done() counts without a lock.  So the zeros are done before
++	 * anything else is started, and the disk's answers come one after
++	 * the other (no G_CF_DIRECT_RECEIVE, below).
++	 */
++	while ((cbp = bioq_takefirst(&zeros)) != NULL) {
++		bzero(cbp->bio_data, cbp->bio_length);
++		cbp->bio_completed = cbp->bio_length;
++		g_std_done(cbp);
 +	}
 +	while ((cbp = bioq_takefirst(&queue)) != NULL)
 +		g_io_request(cbp, cp);
@@ -2179,6 +2200,10 @@ index 0000000..ced19c0
 +	bool same = true;
 +
 +	for (i = 0; i < nbiso_map->nextents; i++) {
++		if (nbiso_map->ext[i].off == ISOBOOT_HOLE) {
++			nbiso_holes = true;
++			continue;
++		}
 +		if (nbiso_map->ext[i].off % pp->sectorsize != 0 ||
 +		    nbiso_map->ext[i].len % pp->sectorsize != 0 ||
 +		    nbiso_map->ext[i].off + nbiso_map->ext[i].len >
@@ -2193,6 +2218,8 @@ index 0000000..ced19c0
 +			return (false);
 +		len = MIN(ISOBOOT_PROBE_LEN - done, nbiso_map->ext[i].len -
 +		    off);
++		if (nbiso_map->ext[i].off == ISOBOOT_HOLE)
++			return (false);
 +		from = nbiso_map->ext[i].off + off;
 +		skip = from % pp->sectorsize;
 +		buf = g_read_data(cp, from - skip,
@@ -2223,7 +2250,8 @@ index 0000000..ced19c0
 +
 +	gp = g_new_geomf(mp, "nbiso");
 +	cp = g_new_consumer(gp);
-+	cp->flags |= G_CF_DIRECT_SEND | G_CF_DIRECT_RECEIVE;
++	if (nbiso_map->nextents == 1)
++		cp->flags |= G_CF_DIRECT_SEND | G_CF_DIRECT_RECEIVE;
 +	if (g_attach(cp, pp) == 0) {
 +		if (g_access(cp, 1, 0, 0) == 0) {
 +			g_topology_unlock();
@@ -2245,8 +2273,11 @@ index 0000000..ced19c0
 +	newpp->mediasize = rounddown(nbiso_map->size, SECTOR);
 +	newpp->sectorsize = MAX(SECTOR, pp->sectorsize);
 +	newpp->mediasize -= newpp->mediasize % newpp->sectorsize;
-+	newpp->flags |= G_PF_DIRECT_SEND | G_PF_DIRECT_RECEIVE |
-+	    (pp->flags & G_PF_ACCEPT_UNMAPPED);
++	if (nbiso_map->nextents == 1)
++		newpp->flags |= G_PF_DIRECT_SEND | G_PF_DIRECT_RECEIVE;
++	/* The zeros are written through an address. */
++	if (!nbiso_holes)
++		newpp->flags |= pp->flags & G_PF_ACCEPT_UNMAPPED;
 +	g_error_provider(newpp, 0);
 +	printf("nbiso: the disc is in %s, %ju MB in %ju piece%s\n", pp->name,
 +	    (uintmax_t)(newpp->mediasize >> 20),
@@ -3045,10 +3076,10 @@ index 0000000..f76e9c1
 +}
 diff --git a/stand/efi/loader/isoboot_linux.c b/stand/efi/loader/isoboot_linux.c
 new file mode 100644
-index 0000000..fe69020
+index 0000000..4825a8b
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_linux.c
-@@ -0,0 +1,715 @@
+@@ -0,0 +1,818 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -3090,7 +3121,11 @@ index 0000000..fe69020
 + * - in one piece, as a partition (BLKPG, in every kernel, no module needed)
 + *   in place of the one the file is in.  Only the kernel's idea of the
 + *   partitions changes, nothing on the disk;
-+ * - in several, as a device-mapper linear device, which needs dm-mod.
++ * - in several, as a device-mapper linear device, which needs dm-mod.  A
++ *   hole is a piece of a loop device on an empty file, as dm-zero is rarely
++ *   there.  The scripts of Debian's live-boot and Ubuntu's casper look for
++ *   their disc on every disk but those of device-mapper, which is changed
++ *   in the initial RAM file system.
 + *
 + * It has no library and no headers but the loader's own: the system calls
 + * and structures are Linux's stable user interface.
@@ -3109,6 +3144,7 @@ index 0000000..fe69020
 +#define	O_WRONLY	1
 +#define	O_RDWR		2
 +#define	O_CLOEXEC	02000000
++#define	O_CREAT		0100
 +#define	SIGCHLD		17
 +#define	CLONE_NEWNS	0x00020000
 +#define	EBUSY		16
@@ -3117,8 +3153,10 @@ index 0000000..fe69020
 +#if defined(__x86_64__)
 +enum {
 +	SYS_read = 0, SYS_write = 1, SYS_close = 3, SYS_ioctl = 16,
-+	SYS_pread64 = 17, SYS_nanosleep = 35, SYS_clone = 56, SYS_execve = 59,
-+	SYS_exit = 60, SYS_wait4 = 61, SYS_setsid = 112, SYS_mount = 165,
++	SYS_pread64 = 17, SYS_pwrite64 = 18, SYS_nanosleep = 35,
++	SYS_clone = 56, SYS_execve = 59,
++	SYS_exit = 60, SYS_wait4 = 61, SYS_ftruncate = 77, SYS_setsid = 112,
++	SYS_mount = 165,
 +	SYS_getdents64 = 217, SYS_openat = 257, SYS_mkdirat = 258,
 +	SYS_unlinkat = 263, SYS_renameat = 264, SYS_unshare = 272,
 +};
@@ -3143,11 +3181,12 @@ index 0000000..fe69020
 +#elif defined(__aarch64__)
 +enum {
 +	SYS_read = 63, SYS_write = 64, SYS_close = 57, SYS_ioctl = 29,
-+	SYS_pread64 = 67, SYS_nanosleep = 101, SYS_clone = 220,
++	SYS_pread64 = 67, SYS_pwrite64 = 68, SYS_nanosleep = 101,
++	SYS_clone = 220,
 +	SYS_execve = 221, SYS_exit = 93, SYS_wait4 = 260, SYS_setsid = 157,
 +	SYS_mount = 40, SYS_getdents64 = 61, SYS_openat = 56,
 +	SYS_mkdirat = 34, SYS_unlinkat = 35, SYS_renameat = 38,
-+	SYS_unshare = 97,
++	SYS_unshare = 97, SYS_ftruncate = 46,
 +};
 +
 +static long
@@ -3172,6 +3211,10 @@ index 0000000..fe69020
 +#else
 +#error "no Linux system calls for this architecture"
 +#endif
++
++/* linux/loop.h */
++#define	LOOP_SET_FD		0x4C00
++#define	LOOP_CTL_GET_FREE	0x4C82
 +
 +/* linux/blkpg.h */
 +#define	BLKROSET		0x125d
@@ -3580,73 +3623,6 @@ index 0000000..fe69020
 +	(void)sys(SYS_exit, 127, 0, 0, 0, 0);
 +}
 +
-+static void
-+dm_header(u32 size, u32 flags)
-+{
-+	memset(&dm.h, 0, sizeof(dm.h));
-+	dm.h.version[0] = 4;
-+	dm.h.data_size = size;
-+	dm.h.data_start = sizeof(dm.h);
-+	dm.h.flags = flags;
-+	put(dm.h.name, "nbiso");
-+	put(dm.h.uuid, "NBISO-disc");
-+}
-+
-+static long
-+attach_mapper(u64 dev, char **envp)
-+{
-+	struct dm_target_spec *t;
-+	u64 at = 0, i;
-+	u32 off;
-+	long rc;
-+	int fd, tries;
-+	char *p;
-+
-+	for (tries = 0; ; tries++) {
-+		if ((fd = openat("/dev/mapper/control", O_RDWR)) >= 0)
-+			break;
-+		if (tries == 100)
-+			return (fd);
-+		modprobe("dm-mod", envp);
-+		msleep(200);
-+	}
-+	dm_header(sizeof(dm.h), DM_READONLY_FLAG);
-+	rc = sys(SYS_ioctl, fd, DM_DEV_CREATE, (long)&dm.h, 0, 0);
-+	if (rc < 0)
-+		goto out;
-+	off = sizeof(dm.h);
-+	for (i = 0; i < map.m.nextents; i++) {
-+		t = (struct dm_target_spec *)(void *)(dm.room + off);
-+		memset(t, 0, sizeof(*t) + DM_LINE);
-+		t->sector_start = at / 512;
-+		/* The last is rounded up to a whole sector. */
-+		t->length = (map.m.ext[i].len + 511) / 512;
-+		t->next = sizeof(*t) + DM_LINE;
-+		put(t->target_type, "linear");
-+		p = putn((char *)(t + 1), dev >> 32);
-+		p = put(putn(put(p, ":"), (u32)dev), " ");
-+		putn(p, map.m.ext[i].off / 512);
-+		at += t->length * 512;
-+		off += t->next;
-+	}
-+	dm_header(off, DM_READONLY_FLAG);
-+	dm.h.target_count = map.m.nextents;
-+	rc = sys(SYS_ioctl, fd, DM_TABLE_LOAD, (long)&dm.h, 0, 0);
-+	if (rc >= 0) {
-+		dm_header(sizeof(dm.h), 0);
-+		dm.h.event_nr = DM_UDEV_PRIMARY;
-+		rc = sys(SYS_ioctl, fd, DM_DEV_SUSPEND, (long)&dm.h, 0, 0);
-+	}
-+	if (rc < 0) {
-+		dm_header(sizeof(dm.h), 0);
-+		(void)sys(SYS_ioctl, fd, DM_DEV_REMOVE, (long)&dm.h, 0, 0);
-+	} else
-+		say("the disc is a device-mapper device, nbiso", "", 0);
-+out:
-+	closefd(fd);
-+	return (rc);
-+}
-+
 +/* The disk's number, "8:16", as major << 32 | minor. */
 +static u64
 +devno(const char *disk)
@@ -3670,11 +3646,131 @@ index 0000000..fe69020
 +	return (v[0] << 32 | v[1]);
 +}
 +
++/*
++ * A device to read zeros from, for the holes: a loop device on a file with
++ * nothing in it, which goes when the image's init is done with this root.
++ */
++static u64
++zero_device(char **envp)
++{
++	char name[32], path[64];
++	u64 i, size = 0;
++	long n;
++	int ctl, fd, file, tries;
++
++	for (i = 0; i < map.m.nextents; i++)
++		if (map.m.ext[i].off == ISOBOOT_HOLE &&
++		    map.m.ext[i].len > size)
++			size = map.m.ext[i].len;
++	file = sys(SYS_openat, AT_FDCWD, (long)"/.nbiso.zero",
++	    O_RDWR | O_CREAT | O_CLOEXEC, 0600, 0);
++	if (file < 0 || sys(SYS_ftruncate, file, (size + 4095) & ~4095ULL, 0,
++	    0, 0) < 0)
++		return (0);
++	for (tries = 0; tries < 100; tries++, msleep(200)) {
++		if ((ctl = openat("/dev/loop-control", O_RDWR)) < 0) {
++			modprobe("loop", envp);
++			continue;
++		}
++		n = sys(SYS_ioctl, ctl, LOOP_CTL_GET_FREE, 0, 0, 0);
++		closefd(ctl);
++		if (n < 0)
++			continue;
++		putn(put(name, "loop"), n);
++		put(put(path, "/dev/"), name);
++		if ((fd = openat(path, O_RDWR)) < 0)
++			continue;
++		/* Someone else can have taken it since. */
++		n = sys(SYS_ioctl, fd, LOOP_SET_FD, file, 0, 0);
++		closefd(fd);
++		if (n == 0) {
++			closefd(file);
++			return (devno(name));
++		}
++	}
++	closefd(file);
++	return (0);
++}
++
++static void
++dm_header(u32 size, u32 flags)
++{
++	memset(&dm.h, 0, sizeof(dm.h));
++	dm.h.version[0] = 4;
++	dm.h.data_size = size;
++	dm.h.data_start = sizeof(dm.h);
++	dm.h.flags = flags;
++	put(dm.h.name, "nbiso");
++}
++
++static long
++attach_mapper(u64 dev, u64 zeros, char **envp)
++{
++	struct dm_target_spec *t;
++	u64 at = 0, from, i, on;
++	u32 off;
++	long rc;
++	int fd, tries;
++	char *p;
++
++	for (tries = 0; ; tries++) {
++		if ((fd = openat("/dev/mapper/control", O_RDWR)) >= 0)
++			break;
++		if (tries == 100)
++			return (fd);
++		modprobe("dm-mod", envp);
++		msleep(200);
++	}
++	dm_header(sizeof(dm.h), DM_READONLY_FLAG);
++	put(dm.h.uuid, "NBISO-disc");	/* only here: then it has a name */
++	rc = sys(SYS_ioctl, fd, DM_DEV_CREATE, (long)&dm.h, 0, 0);
++	if (rc < 0)
++		goto out;
++	off = sizeof(dm.h);
++	for (i = 0; i < map.m.nextents; i++) {
++		t = (struct dm_target_spec *)(void *)(dm.room + off);
++		memset(t, 0, sizeof(*t) + DM_LINE);
++		t->sector_start = at / 512;
++		/* The last is rounded up to a whole sector. */
++		t->length = (map.m.ext[i].len + 511) / 512;
++		t->next = sizeof(*t) + DM_LINE;
++		put(t->target_type, "linear");
++		from = map.m.ext[i].off;
++		on = dev;
++		if (from == ISOBOOT_HOLE) {
++			from = 0;
++			on = zeros;
++		}
++		p = putn((char *)(t + 1), on >> 32);
++		p = put(putn(put(p, ":"), (u32)on), " ");
++		putn(p, from / 512);
++		at += t->length * 512;
++		off += t->next;
++	}
++	dm_header(off, DM_READONLY_FLAG);
++	dm.h.target_count = map.m.nextents;
++	rc = sys(SYS_ioctl, fd, DM_TABLE_LOAD, (long)&dm.h, 0, 0);
++	if (rc >= 0) {
++		dm_header(sizeof(dm.h), 0);
++		dm.h.event_nr = DM_UDEV_PRIMARY;
++		rc = sys(SYS_ioctl, fd, DM_DEV_SUSPEND, (long)&dm.h, 0, 0);
++	}
++	if (rc < 0) {
++		dm_header(sizeof(dm.h), 0);
++		(void)sys(SYS_ioctl, fd, DM_DEV_REMOVE, (long)&dm.h, 0, 0);
++	} else
++		say("the disc is a device-mapper device, nbiso", "", 0);
++out:
++	closefd(fd);
++	return (rc);
++}
++
 +static int
 +one_disk(const char *name, void *arg)
 +{
 +	char path[256], *p;
 +	long rc;
++	u64 i, zeros = 0;
 +	int fd;
 +
 +	if (starts(name, "loop") || starts(name, "ram") ||
@@ -3692,12 +3788,18 @@ index 0000000..fe69020
 +		return (0);
 +	}
 +	say("found the image on ", name, 0);
++	for (i = 0; i < map.m.nextents; i++)
++		if (map.m.ext[i].off == ISOBOOT_HOLE && zeros == 0 &&
++		    (zeros = zero_device(arg)) == 0) {
++			say("can't make a device for the holes", "", 0);
++			break;
++		}
 +	rc = -1;
 +	if (map.m.nextents == 1)
 +		rc = attach_partition(fd, name);
 +	closefd(fd);
 +	if (rc < 0)
-+		rc = attach_mapper(devno(name), arg);
++		rc = attach_mapper(devno(name), zeros, arg);
 +	if (rc < 0)
 +		say("can't make the disc's device from ", name, rc);
 +	return (1);
@@ -3727,6 +3829,32 @@ index 0000000..fe69020
 +	say("the image's disk didn't appear", "", 0);
 +}
 +
++/* Have a script not leave out the device-mapper's disks: same length. */
++static int
++one_script(const char *name, void *dir)
++{
++	static const char skip[] = "|ram|dm-|";
++	static char text[256 * 1024];
++	char path[256];
++	long i, n;
++	ulong j;
++	int fd;
++
++	put(put(put(path, dir), "/"), name);
++	if ((fd = openat(path, O_RDWR)) < 0)
++		return (0);
++	n = sys(SYS_read, fd, (long)text, sizeof(text), 0, 0);
++	for (i = 0; i + (long)sizeof(skip) - 1 <= n; i++) {
++		for (j = 0; j < sizeof(skip) - 1; j++)
++			if (text[i + j] != skip[j])
++				break;
++		if (j == sizeof(skip) - 1)
++			(void)sys(SYS_pwrite64, fd, (long)"_", 1, i + 7, 0);
++	}
++	closefd(fd);
++	return (0);
++}
++
 +__attribute__((__used__)) void
 +start(long *sp)
 +{
@@ -3752,6 +3880,12 @@ index 0000000..fe69020
 +	if (got >= sizeof(struct isoboot_map) &&
 +	    map.m.magic == ISOBOOT_MAGIC && map.m.nextents > 0 &&
 +	    map.m.nextents <= ISOBOOT_MAXEXTENTS) {
++		if (map.m.nextents > 1) {
++			(void)each("/lib/live/boot", one_script,
++			    (void *)"/lib/live/boot");
++			(void)each("/scripts", one_script,
++			    (void *)"/scripts");
++		}
 +		pid = sys(SYS_clone, SIGCHLD, 0, 0, 0, 0);
 +		if (pid == 0) {
 +			child(envp);
@@ -4729,17 +4863,18 @@ index aaba0aa..e5372a2 100644
  
  extern void	srandom(unsigned int);
 diff --git a/stand/libsa/ufs.c b/stand/libsa/ufs.c
-index 868e8d4..7a5098b 100644
+index 868e8d4..bc1967b 100644
 --- a/stand/libsa/ufs.c
 +++ b/stand/libsa/ufs.c
-@@ -960,3 +960,39 @@ ufs_unmount(const char *dev __unused, void *data)
+@@ -960,3 +960,40 @@ ufs_unmount(const char *dev __unused, void *data)
  	free(mnt);
  	return (0);
  }
 +
 +/*
 + * NextBSD: call back with each run of an open file's data on the device
-+ * (byte offset and length), in file order, for isoboot.
++ * (byte offset and length), in file order, for isoboot.  A hole, which
++ * cp(1) makes for zeros, has the offset ~0ULL.
 + */
 +int
 +ufs_extents(struct open_file *f, int (*cb)(void *, uint64_t, uint64_t),
@@ -4756,12 +4891,12 @@ index 868e8d4..7a5098b 100644
 +	for (blk = 0; lblktosize(fs, (uint64_t)blk) < size; blk++) {
 +		if ((rc = block_map(f, blk, &dblk)) != 0)
 +			return (rc);
-+		if (dblk == 0)
-+			return (EINVAL);	/* a hole */
-+		off = (uint64_t)fsbtodb(fs, dblk) * DEV_BSIZE;
++		off = dblk == 0 ? ~0ULL :
++		    (uint64_t)fsbtodb(fs, dblk) * DEV_BSIZE;
 +		len = MIN((uint64_t)fs->fs_bsize,
 +		    size - lblktosize(fs, (uint64_t)blk));
-+		if (runlen != 0 && off == runoff + runlen) {
++		if (runlen != 0 && (runoff == ~0ULL ? off == runoff :
++		    off == runoff + runlen)) {
 +			runlen += len;
 +			continue;
 +		}
@@ -4870,10 +5005,10 @@ index ad1d210..5f8e276 100644
  function cli.boot(...)
 diff --git a/stand/lua/iso.lua b/stand/lua/iso.lua
 new file mode 100644
-index 0000000..3cea286
+index 0000000..af7cf99
 --- /dev/null
 +++ b/stand/lua/iso.lua
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,139 @@
 +--
 +-- SPDX-License-Identifier: BSD-2-Clause
 +--
@@ -4883,14 +5018,15 @@ index 0000000..3cea286
 +-- semicolons (a directory can name its device: disk1p1:/images).
 +-- iso.list(true), for a person who is choosing, also looks for those, and
 +-- in the top directory, on every partition of every disk, which takes
-+-- longer.  With /Local or /usr on a partition of its own, what is in it is
-+-- found there.  Starting one is loader.efi's isoboot command
++-- longer.  With /Local or /System on a partition of its own, what is in it
++-- is found there.  Starting one is loader.efi's isoboot command
 +-- (stand/efi/loader/isoboot.c).
 +--
 +
 +local iso = {}
 +
-+local PATH = "/isos;/boot/isos;/Local/Library/Boot/Images"
++local PATH = "/isos;/boot/isos;/Local/Library/Boot/Images;" ..
++    "/System/Library/Boot/Images"
 +-- How far to look for other disks and their partitions (GPT, and MBR
 +-- slices, which the loader takes as diskNpM too).
 +local DISKS, PARTS = 8, 8
@@ -4967,7 +5103,8 @@ index 0000000..3cea286
 +			-- Those that name a device are not for others.
 +			if dir:sub(1, 1) == "/" then
 +				add(list, seen, dev .. ":" .. dir)
-+				local rest = dir:match("^/Local(/.+)$")
++				local rest = dir:match("^/Local(/.+)$") or
++				    dir:match("^/System(/.+)$")
 +				if rest ~= nil then
 +					add(list, seen, dev .. ":" .. rest)
 +				end
