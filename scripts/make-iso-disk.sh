@@ -1,17 +1,21 @@
 #!/bin/sh
 # make-iso-disk.sh -- a disk that starts disc images from their files: a USB
 # stick, an SSD, any whole disk that isn't in use.
-# Runs on NextBSD, as root:
+# Runs on NextBSD and on Linux, as root:
 #
 #   make-iso-disk.sh                     list the disks
-#   make-iso-disk.sh [-y] da0 [image]    ERASE da0 and set it up
+#   make-iso-disk.sh [-y] disk [image]   ERASE the disk and set it up
+#
+# image is an .iso or .img file that is there already, or a URL.  Without it
+# the newest gershwin-on-nextbsd dev image is downloaded.  -y doesn't ask
+# before erasing.
 #
 # The disk gets an EFI partition with the boot loader that has isoboot
-# (patches/README.md, 0031), and a UFS partition with the loader's own files
-# and one image in /Local/Library/Boot/Images.  The image is a file or a URL;
-# without one it is the newest gershwin-on-nextbsd dev image.  More images can
-# be copied into that folder later; the loader then asks which to start and
-# remembers it, until a key is held at the start.  -y doesn't ask before erasing.
+# (patches/README.md, 0031), and a partition with the loader's own files and
+# the image in /Local/Library/Boot/Images: UFS on NextBSD; FAT32 on Linux,
+# which can't write UFS.  A file on FAT32 has to be smaller than 4 GB.  More
+# images can be copied into that folder later; the loader then asks which to
+# start and remembers it, until a key is held at the start.
 #
 # LOADER in the environment replaces the loader's archive (file or URL).
 set -eu
@@ -23,37 +27,182 @@ IMAGES=/Local/Library/Boot/Images
 ESP_MB=100
 # FAT32 needs 65525 clusters, which have at least 4096 bytes on some disks.
 ESP_MB_4K=300
-PATH=/sbin:/bin:/usr/sbin:/usr/bin
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 export PATH
+TAB=$(printf '\t')
 
 die() { echo "make-iso-disk: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
 
+# --- What differs between the systems ------------------------------------
+# disks              the whole disks that can be written to
+# describe DISK      a line about it
+# contents DISK      its partitions, for a person
+# providers DISK     it and everything on it, as names in /dev
+# mounted DISK       "/dev/name<TAB>mount point" of what is mounted from it
+# in_use DISK        die if the system needs it (other than mounted())
+# geometry DISK      set SECTOR and HAVE, in bytes
+# partition DISK     make the two partitions, and set ESP and DATA
+# format_esp, format_data
+# check_data         whether the second one is sound
+# download URL FILE, size_of_url URL
+
+case $(uname -s) in
+NextBSD|FreeBSD)
+	NEEDS="gpart newfs newfs_msdos fetch diskinfo"
+	HINT=
+	ESP_TYPE=msdosfs DATA_TYPE=ufs DATA_NAME=UFS
+
+	disks() {
+		sysctl -n kern.disks | tr ' ' '\n' |
+		    grep -vE '^cd[0-9]|boot|rpmb' | sort
+	}
+	describe() {
+		geom disk list "$1" | awk -v d="$1" '
+		    $1 == "Mediasize:" { size = $3 }
+		    $1 == "descr:" { sub(/^ *descr: */, ""); descr = $0 }
+		    END { gsub(/[()]/, "", size)
+			printf "  %s  %s  %s\n", d, size, descr }'
+	}
+	contents() {
+		gpart show -p "$1" 2>/dev/null || echo "  (no partitions)"
+	}
+	providers() {
+		sysctl -n kern.geom.conftxt | awk -v disk="$1" '
+		    $1 == 0 { on = ($2 == "DISK" && $3 == disk) }
+		    on { print $3 }'
+	}
+	mounted() {
+		for p in $(providers "$1"); do
+			mount | sed -n "s,^/dev/$p on \(.*\) ([^(]*)\$,/dev/$p$TAB\1,p"
+		done
+	}
+	in_use() {
+		! providers "$1" | grep -qx nbiso ||
+		    die "the running system's image is on $1"
+		for p in $(providers "$1"); do
+			! swapinfo 2>/dev/null | grep -q "^/dev/$p " ||
+			    die "$p is swap space"
+		done
+	}
+	geometry() {
+		SECTOR=$(diskinfo "/dev/$1" | awk '{ print $2 }')
+		HAVE=$(diskinfo "/dev/$1" | awk '{ print $3 }')
+	}
+	partition() {
+		gpart destroy -F "$1" >/dev/null 2>&1 || true
+		gpart create -s gpt "$1"
+		gpart add -t efi -a 1m -s "${ESP_MB}m" "$1"
+		gpart add -t freebsd-ufs -a 1m "$1"
+		ESP=${1}p1 DATA=${1}p2
+	}
+	format_esp() {
+		newfs_msdos -F 32 -c 1 -L EFISYS "/dev/$ESP" >/dev/null
+	}
+	format_data() { newfs -U -L ISOS "/dev/$DATA" >/dev/null; }
+	check_data() { fsck_ffs -n "/dev/$DATA" >/dev/null; }
+	download() { fetch -o "$2" "$1"; }
+	size_of_url() { fetch -s "$1"; }
+	;;
+
+Linux)
+	NEEDS="lsblk sfdisk mkfs.vfat fsck.vfat"
+	HINT=" (on Devuan and Debian: apt-get install fdisk dosfstools)"
+	ESP_TYPE=vfat DATA_TYPE=vfat DATA_NAME=FAT32
+
+	disks() {
+		lsblk -dnro NAME,TYPE,RO |
+		    awk '$2 == "disk" && $3 == 0 { print $1 }' |
+		    grep -vE '^(zram|ram|loop|fd|nbd)[0-9]|boot|rpmb' | sort
+	}
+	describe() { echo "  $(lsblk -dno NAME,SIZE,MODEL "/dev/$1")"; }
+	contents() { lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINT "/dev/$1"; }
+	providers() { lsblk -nro KNAME "/dev/$1"; }
+	mounted() {
+		lsblk -nro KNAME,MAJ:MIN "/dev/$1" | while read -r p dev; do
+			# By number, or by name (btrfs has numbers of its own).
+			awk -v dev="$dev" -v name="/dev/$p" '{
+			    for (i = 7; $i != "-"; i++) ;
+			    if ($3 == dev || $(i + 2) == name)
+				print name "\t" $5 }' /proc/self/mountinfo |
+			while IFS=$TAB read -r name at; do
+				# Spaces and the like are \040 there.
+				printf '%s\t%b\n' "$name" \
+				    "$(printf '%s\n' "$at" | sed 's/\\/\\0/g')"
+			done
+		done
+	}
+	in_use() {
+		lsblk -nro KNAME,TYPE "/dev/$1" | while read -r p type; do
+			case $type in
+			disk|part) ;;
+			*) die "$1 is in use, for $p ($type)" ;;
+			esac
+			! grep -q "^/dev/$p[[:space:]]" /proc/swaps ||
+			    die "$p is swap space"
+		done
+	}
+	geometry() {
+		SECTOR=$(lsblk -dnro LOG-SEC "/dev/$1" | tr -d ' ')
+		HAVE=$(lsblk -bdnro SIZE "/dev/$1" | tr -d ' ')
+	}
+	partition() {
+		# FAT32 counts its sectors in 32 bits.
+		rest=
+		[ "$HAVE" -lt 2199023255552 ] || rest=2000GiB
+		printf '%s\n' "label: gpt" ",${ESP_MB}MiB,U" \
+		    ",$rest,EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" |
+		    sfdisk -q --wipe always --wipe-partitions always "/dev/$1"
+		case $1 in
+		*[0-9]) ESP=${1}p1 DATA=${1}p2 ;;
+		*) ESP=${1}1 DATA=${1}2 ;;
+		esac
+		n=0
+		until [ -b "/dev/$ESP" ] && [ -b "/dev/$DATA" ]; do
+			n=$((n + 1))
+			[ "$n" -lt 20 ] || die "/dev/$DATA didn't appear"
+			sleep 1
+		done
+	}
+	format_esp() {
+		mkfs.vfat -F 32 -s 1 -n EFISYS "/dev/$ESP" >/dev/null
+	}
+	format_data() { mkfs.vfat -F 32 -n ISOS "/dev/$DATA" >/dev/null; }
+	check_data() { fsck.vfat -n "/dev/$DATA" >/dev/null; }
+	if command -v curl >/dev/null; then
+		download() { curl -fL -# -o "$2" "$1"; }
+		size_of_url() {
+			curl -fsSLI "$1" | tr -d '\r' | awk '
+			    tolower($1) == "content-length:" { n = $2 }
+			    END { print n }'
+		}
+	else
+		NEEDS="$NEEDS wget"
+		HINT=" (on Devuan and Debian: apt-get install fdisk dosfstools wget)"
+		download() { wget -O "$2" "$1"; }
+		size_of_url() {
+			wget --spider -S "$1" 2>&1 | tr -d '\r' | awk '
+			    tolower($1) == "content-length:" { n = $2 }
+			    END { print n }'
+		}
+	fi
+	;;
+
+*)	die "this needs NextBSD or Linux" ;;
+esac
+
+# --- The same everywhere -------------------------------------------------
 # A file or URL $1 to the file $2.
 get() {
 	case "$1" in
-	http://*|https://*) fetch -o "$2" "$1" ;;
+	http://*|https://*) download "$1" "$2" ;;
 	*) cp "$1" "$2" ;;
 	esac
 }
 
-# Every GEOM provider on the disk $1: itself, its partitions, their labels.
-providers() {
-	sysctl -n kern.geom.conftxt | awk -v disk="$1" '
-	    $1 == 0 { on = ($2 == "DISK" && $3 == disk) }
-	    on { print $3 }'
-}
-
-# "device<TAB>mount point" of what is mounted from the disk $1.
-mounted() {
-	for p in $(providers "$1"); do
-		mount | sed -n "s,^/dev/$p on \(.*\) ([^(]*)\$,/dev/$p	\1,p"
-	done
-}
-
 # Unmount everything from the disk; the desktop mounts what appears.
 release() {
-	mounted "$DISK" | while IFS='	' read -r dev at; do
+	mounted "$DISK" | while IFS=$TAB read -r dev at; do
 		n=0
 		until umount "$at" 2>/dev/null; do
 			n=$((n + 1))
@@ -63,15 +212,15 @@ release() {
 	done
 }
 
-# Mount the partition $1 of type $2 and set MNT.  The desktop may be faster.
+# Mount the partition $1 of type $2 on the directory $3 and set MNT.  The
+# desktop may be faster, and then it is where that put it.
 attach() {
 	n=0
 	while :; do
-		MNT=$(mounted "$DISK" | sed -n "s,^/dev/$1	,,p" | head -1)
+		MNT=$(mounted "$DISK" | sed -n "s,^/dev/$1$TAB,,p" | head -1)
 		[ -z "$MNT" ] || return 0
-		mkdir -p "$TMP/$1"
-		if mount -t "$2" "/dev/$1" "$TMP/$1" 2>/dev/null; then
-			MNT=$TMP/$1
+		if mount -t "$2" "/dev/$1" "$3" 2>/dev/null; then
+			MNT=$3
 			return 0
 		fi
 		n=$((n + 1))
@@ -80,13 +229,10 @@ attach() {
 	done
 }
 
-# The disks that can be written to: no CDs, no boot areas of eMMC.
-disks() {
-	sysctl -n kern.disks | tr ' ' '\n' | grep -vE '^cd[0-9]|boot|rpmb' | sort
-}
-
 usage() {
-	echo "usage: ${0##*/} [-y] disk [image file or URL]" >&2
+	echo "usage: ${0##*/} [-y] disk [image]" >&2
+	echo "  image: an .iso or .img file, or a URL; otherwise the newest" >&2
+	echo "  gershwin-on-nextbsd dev image is downloaded" >&2
 	echo "Disks:" >&2
 	for d in $(disks); do
 		describe "$d" >&2
@@ -94,13 +240,9 @@ usage() {
 	exit 1
 }
 
-describe() {
-	geom disk list "$1" | awk -v d="$1" '
-	    $1 == "Mediasize:" { size = $3 }
-	    $1 == "descr:" { sub(/^ *descr: */, ""); descr = $0 }
-	    END { gsub(/[()]/, "", size); printf "  %s  %s  %s\n", d, size, descr }'
-}
-
+for c in $NEEDS; do
+	command -v "$c" >/dev/null || die "$c is missing$HINT"
+done
 YES=
 while getopts y o; do
 	case $o in y) YES=1 ;; *) usage ;; esac
@@ -112,37 +254,38 @@ IMAGE=${2:-}
 
 # --- Before anything is changed ------------------------------------------
 [ "$(id -u)" = 0 ] || die "run this as root"
-[ "$(uname -s)" = NextBSD ] || [ "$(uname -s)" = FreeBSD ] ||
-    die "this needs NextBSD"
 disks | grep -qxF -- "$DISK" ||
     die "$DISK is not a whole disk; run this without arguments to list them"
 
 # Never a disk in use: the running system's disc image, a partition mounted
 # for the system, swap, or part of a ZFS pool.
-providers "$DISK" | grep -qx nbiso &&
-    die "the running system's image is on $DISK"
-mounted "$DISK" | while IFS='	' read -r dev at; do
+(in_use "$DISK") || exit 1
+mounted "$DISK" | while IFS=$TAB read -r dev at; do
 	case $at in
-	/Volumes/*|/media/*|/mnt|/mnt/*) ;;
+	/Volumes/*|/media/*|/run/media/*|/mnt|/mnt/*) ;;
 	*) die "$dev is in use, as $at" ;;
 	esac
 done || exit 1
 for p in $(providers "$DISK"); do
-	! swapinfo 2>/dev/null | grep -q "^/dev/$p " || die "$p is swap space"
-	! zpool status -P 2>/dev/null | awk '{ print $1 }' |
+	! zpool status -LP 2>/dev/null | awk '{ print $1 }' |
 	    grep -qxF "/dev/$p" || die "$p is part of a ZFS pool in use"
 done
 
+# Everything that is removed again is named from /tmp/iso-disk. on, so that
+# it can't be anything else.
 TMP=$(mktemp -d /tmp/iso-disk.XXXXXX)
+ID=${TMP#/tmp/iso-disk.}
+mkdir "$TMP/files" "$TMP/esp" "$TMP/data"
 finish() {
 	rc=$?
 	trap - EXIT
-	for m in "$TMP"/*; do
-		[ ! -d "$m" ] || umount "$m" 2>/dev/null || true
-	done
-	# Never through something still mounted there.
-	rm -f "$TMP/loader.tgz" "$TMP/release"
-	rmdir "$TMP"/* "$TMP" 2>/dev/null || true
+	umount "/tmp/iso-disk.$ID/esp" 2>/dev/null || true
+	umount "/tmp/iso-disk.$ID/data" 2>/dev/null || true
+	rm -rf "/tmp/iso-disk.$ID/files"
+	rm -f "/tmp/iso-disk.$ID/loader.tgz" "/tmp/iso-disk.$ID/release"
+	# These fail, and nothing is lost, if one is still mounted.
+	rmdir "/tmp/iso-disk.$ID/esp" "/tmp/iso-disk.$ID/data" \
+	    "/tmp/iso-disk.$ID" 2>/dev/null || true
 	exit $rc
 }
 trap finish EXIT
@@ -150,48 +293,55 @@ trap 'exit 1' INT TERM HUP
 
 if [ -z "$IMAGE" ]; then
 	say "looking for the newest gershwin-on-nextbsd dev image"
-	fetch -q -o "$TMP/release" "$RELEASE"
+	download "$RELEASE" "$TMP/release" 2>/dev/null ||
+	    die "can't reach $RELEASE"
 	IMAGE=$(tr ',' '\n' < "$TMP/release" |
 	    sed -n 's/.*"browser_download_url": *"\([^"]*-x86_64\.iso\)".*/\1/p' |
 	    sort | tail -1)
 	[ -n "$IMAGE" ] || die "no x86_64 image in the nextbsd-dev release"
 fi
-NAME=${IMAGE%%\?*}
+case $IMAGE in
+http://*|https://*)
+	NAME=${IMAGE%%\?*}
+	SIZE=$(size_of_url "$IMAGE" | tr -d ' ')
+	;;
+*)
+	NAME=$IMAGE
+	[ -f "$IMAGE" ] || die "there is no file $IMAGE"
+	REAL=$(realpath "$IMAGE")
+	mounted "$DISK" | while IFS=$TAB read -r dev at; do
+		case $REAL in
+		"$at"/*) die "$IMAGE is on $DISK, which would be erased" ;;
+		esac
+	done || exit 1
+	SIZE=$(wc -c < "$IMAGE" | tr -d ' ')
+	;;
+esac
 NAME=${NAME##*/}
 case $NAME in
 *.[iI][sS][oO]|*.[iI][mM][gG]) ;;
 *) die "$IMAGE is not an .iso or .img file" ;;
 esac
-case $IMAGE in
-http://*|https://*) SIZE=$(fetch -s "$IMAGE") ;;
-*)
-	[ -f "$IMAGE" ] || die "there is no file $IMAGE"
-	for p in $(mounted "$DISK" | cut -f2 | tr ' ' '?'); do
-		case $(realpath "$IMAGE") in
-		$p/*) die "$IMAGE is on $DISK, which would be erased" ;;
-		esac
-	done
-	SIZE=$(stat -f %z "$IMAGE")
-	;;
-esac
 case $SIZE in ''|*[!0-9]*) die "can't get the size of $IMAGE" ;; esac
-HAVE=$(diskinfo "/dev/$DISK" | awk '{ print $3 }')
-[ "$(diskinfo "/dev/$DISK" | awk '{ print $2 }')" = 512 ] || ESP_MB=$ESP_MB_4K
-# UFS keeps 8% free, and has its own tables.
+[ "$DATA_NAME" != FAT32 ] || [ "$SIZE" -lt 4294967296 ] ||
+    die "$NAME is 4 GB or larger, which FAT32 can't hold; use NextBSD for it"
+geometry "$DISK"
+[ "$SECTOR" = 512 ] || ESP_MB=$ESP_MB_4K
+# File systems have their own tables, and UFS keeps 8% free.
 [ "$HAVE" -gt $((SIZE / 100 * 115 + (ESP_MB + 64) * 1048576)) ] ||
     die "$DISK is too small for $IMAGE"
 
 say "getting the loader"
 get "$LOADER" "$TMP/loader.tgz"
+tar -C "$TMP/files" -xzf "$TMP/loader.tgz"
 # An older one stops at its prompt on a disk without a system.
-tar -xOzf "$TMP/loader.tgz" boot/lua/iso.lua 2>/dev/null |
-    grep -q '^function iso.only' ||
+grep -q '^function iso.only' "$TMP/files/boot/lua/iso.lua" 2>/dev/null ||
     die "$LOADER is not a loader that starts images by itself"
 
 echo
 describe "$DISK"
 echo "  image: $IMAGE"
-gpart show -p "$DISK" 2>/dev/null || echo "  (no partitions)"
+contents "$DISK"
 echo
 if [ -z "$YES" ]; then
 	printf 'EVERYTHING on %s will be erased. Type "erase %s" to go on: ' \
@@ -203,52 +353,50 @@ fi
 # --- From here the disk is erased ----------------------------------------
 say "partitioning $DISK"
 release
-gpart destroy -F "$DISK" >/dev/null 2>&1 || true
-gpart create -s gpt "$DISK"
-gpart add -t efi -a 1m -s "${ESP_MB}m" "$DISK"
-gpart add -t freebsd-ufs -a 1m "$DISK"
+partition "$DISK"
 say "clearing what was in the new partitions"
 # What was there before may be found, and mounted, in the new partitions.
 sleep 2
 release
-for p in 1 2; do
-	dd if=/dev/zero of="/dev/${DISK}p$p" bs=1m count=1 2>/dev/null
+for p in "$ESP" "$DATA"; do
+	dd if=/dev/zero of="/dev/$p" bs=1048576 count=1 2>/dev/null
 done
-say "formatting ${DISK}p1 (EFI)"
-newfs_msdos -F 32 -c 1 -L EFISYS "/dev/${DISK}p1" >/dev/null
-say "formatting ${DISK}p2 (UFS); a large or slow disk takes a while"
-newfs -U -L ISOS "/dev/${DISK}p2" >/dev/null
+say "formatting $ESP (EFI)"
+format_esp
+say "formatting $DATA ($DATA_NAME); a large or slow disk takes a while"
+format_data
 
 say "installing the loader"
-attach "${DISK}p2" ufs
-UFS=$MNT
-tar -C "$UFS" -xzf "$TMP/loader.tgz"
+attach "$DATA" "$DATA_TYPE" "$TMP/data"
+TO=$MNT
+# FAT has no links and no owners.
+cp -RL "$TMP/files/boot" "$TO/"
 # There is no system on the disk, only images, so the loader starts one of
 # them.  It keeps the last choice in this file, whose size it can't change.
 dd if=/dev/zero bs=512 count=1 2>/dev/null | tr '\0' '\n' \
-    > "$UFS/boot/isoboot.last"
-cat > "$UFS/boot/loader.conf" <<'CONF'
+    > "$TO/boot/isoboot.last"
+cat > "$TO/boot/loader.conf" <<'CONF'
 autoboot_delay="0"
 beastie_disable="YES"
 boot_splash="YES"
 splash=""
 CONF
-attach "${DISK}p1" msdosfs
+attach "$ESP" "$ESP_TYPE" "$TMP/esp"
 mkdir -p "$MNT/EFI/BOOT"
-cp "$UFS/boot/loader.efi" "$MNT/EFI/BOOT/BOOTX64.EFI"
-cmp "$UFS/boot/loader.efi" "$MNT/EFI/BOOT/BOOTX64.EFI"
+cp "$TO/boot/loader.efi" "$MNT/EFI/BOOT/BOOTX64.EFI"
+cmp "$TO/boot/loader.efi" "$MNT/EFI/BOOT/BOOTX64.EFI"
 
 say "copying the image (this takes a while)"
-mkdir -p "$UFS$IMAGES"
-get "$IMAGE" "$UFS$IMAGES/$NAME"
+mkdir -p "$TO$IMAGES"
+get "$IMAGE" "$TO$IMAGES/$NAME"
 say "writing the rest to the disk; don't unplug it yet"
 sync
-[ "$(stat -f %z "$UFS$IMAGES/$NAME")" = "$SIZE" ] ||
+[ "$(wc -c < "$TO$IMAGES/$NAME" | tr -d ' ')" = "$SIZE" ] ||
     die "the image on the disk is incomplete"
 
 release
-say "checking the UFS partition"
-fsck_ffs -n "/dev/${DISK}p2" >/dev/null || die "the UFS partition has errors"
+say "checking $DATA"
+check_data || die "$DATA has errors"
 say "done. Start the computer from $DISK (UEFI): the image starts by itself."
 echo "    With more images in $IMAGES it asks which one, and"
 echo "    remembers it.  Hold Option (Alt) or Space at the start to choose again."
