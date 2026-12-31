@@ -414,6 +414,10 @@ firmware keeps it for the loader; not all do, and none before it has started
 the keyboard. On a disk with a system, Space at that moment opens the Startup
 Manager as Option does.
 
+An image starts without any text from this loader: the boot splash is shown
+until the image's own boot loader takes the screen (`boot-video leave`). If it
+doesn't start, the screen turns to text with only the reason.
+
 Each other disk is searched once, while the Startup Manager is on the screen.
 A key that is pressed meanwhile stops the search before its next read from the
 disk (`isopoll`), and it goes on from there after the key. Once a second it

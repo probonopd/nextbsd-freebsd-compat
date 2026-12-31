@@ -34,6 +34,9 @@ one of X.Org's bitmap fonts, and dark on the grey boot splash, whose colour now 
 Other disks are searched once, without keeping a key waiting, and again only
 when they are plugged in.
 
+An image starts behind the boot splash, without this loader's text, which is
+only shown if it doesn't start.
+
 What its keys do and its countdown are symbols, not English words.
 
 An image with a /.VolumeIcon.icns or /.VolumeIcon.png on its ISO 9660 file
@@ -54,7 +57,7 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/common/gfx_fb.c              |   3 +-
  stand/common/nbsd_boot_video.h     |   2 +-
  stand/efi/include/efilib.h         |   3 +
- stand/efi/libefi/efi_console.c     |  35 +-
+ stand/efi/libefi/efi_console.c     |  51 +-
  stand/efi/libefi/efipart.c         | 121 ++++-
  stand/efi/loader/Makefile          |  90 ++++
  stand/efi/loader/conf.c            |   1 +
@@ -84,8 +87,8 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/lua/iso.lua                  | 380 +++++++++++++++
  stand/lua/loader.lua               |  25 +-
  stand/lua/ring.lua                 |  52 ++
- stand/lua/startup.lua              | 528 +++++++++++++++++---
- 35 files changed, 7140 insertions(+), 88 deletions(-)
+ stand/lua/startup.lua              | 529 +++++++++++++++++---
+ 35 files changed, 7155 insertions(+), 90 deletions(-)
 
 diff --git a/stand/common/bcache.c b/stand/common/bcache.c
 index f4805cb..7b99d57 100644
@@ -162,10 +165,10 @@ index e192043..0bb178c 100644
  
  #endif	/* _LOADER_EFILIB_H */
 diff --git a/stand/efi/libefi/efi_console.c b/stand/efi/libefi/efi_console.c
-index e122eae..3db06ae 100644
+index e122eae..05b1262 100644
 --- a/stand/efi/libefi/efi_console.c
 +++ b/stand/efi/libefi/efi_console.c
-@@ -1429,6 +1429,22 @@ efi_boot_video_serial(void)
+@@ -1429,8 +1429,25 @@ efi_boot_video_serial(void)
  	return (boot_v_display == GRAPHICS_MODE && bv_serial_in != NULL);
  }
  
@@ -186,9 +189,13 @@ index e122eae..3db06ae 100644
 +}
 +
  COMMAND_SET(boot_video, "boot-video",
-     "boot-video mode: status, is-graphics, text, keyboard", command_boot_video);
+-    "boot-video mode: status, is-graphics, text, keyboard", command_boot_video);
++    "boot-video mode: status, is-graphics, text, keyboard, leave",
++    command_boot_video);
  
-@@ -1443,12 +1459,14 @@ command_boot_video(int argc, char *argv[])
+ static int
+ command_boot_video(int argc, char *argv[])
+@@ -1443,16 +1460,29 @@ command_boot_video(int argc, char *argv[])
  	if (strcmp(argv[1], "is-graphics") == 0)
  		return (boot_v_display == GRAPHICS_MODE ? CMD_OK : CMD_ERROR);
  	if (strcmp(argv[1], "text") == 0) {
@@ -200,10 +207,26 @@ index e122eae..3db06ae 100644
  	if (strcmp(argv[1], "keyboard") == 0) {
  		bv_keyboard = true;
 +		bv_expose_modifiers(true);
++		return (CMD_OK);
++	}
++	/*
++	 * Another boot program takes over: the screen stays graphics, and if
++	 * it comes back, only the text from here on is shown.
++	 */
++	if (strcmp(argv[1], "leave") == 0) {
++		bv_expose_modifiers(false);
++		boot_video_ring_head = 0;
++		boot_video_ring_wrapped = false;
  		return (CMD_OK);
  	}
  	snprintf(command_errbuf, sizeof(command_errbuf),
-@@ -1570,8 +1588,14 @@ efi_readkey_ex(void)
+-	    "usage: boot-video [status | is-graphics | text | keyboard]");
++	    "usage: boot-video [status | is-graphics | text | keyboard | "
++	    "leave]");
+ 	return (CMD_ERROR);
+ }
+ 
+@@ -1570,8 +1600,14 @@ efi_readkey_ex(void)
  		 * The shift state and/or toggle state may not be valid,
  		 * but we still can have ScanCode or UnicodeChar.
  		 */
@@ -220,7 +243,7 @@ index e122eae..3db06ae 100644
  		keybuf_inschar(kp);
  		return (true);
  	}
-@@ -1637,6 +1661,13 @@ efi_cons_poll(void)
+@@ -1637,6 +1673,13 @@ efi_cons_poll(void)
  		return (key_pending);
  	}
  
@@ -7259,7 +7282,7 @@ index 0000000..af0089d
 +"*T*$+T'$,T$$",
 +}
 diff --git a/stand/lua/startup.lua b/stand/lua/startup.lua
-index 92b8f73..8e69775 100644
+index 92b8f73..ac29661 100644
 --- a/stand/lua/startup.lua
 +++ b/stand/lua/startup.lua
 @@ -16,9 +16,13 @@
@@ -7506,7 +7529,7 @@ index 92b8f73..8e69775 100644
  	end
  
  	local g = 36 * s
-@@ -150,43 +299,96 @@ local function draw(list, sel, flags, geo)
+@@ -150,43 +299,97 @@ local function draw(list, sel, flags, geo)
  	    "nextbsd-startup-go", s),
  	    w // 2 - g // 2, gy, w // 2 - g // 2 + g, gy + g, 2)
  
@@ -7618,9 +7641,10 @@ index 92b8f73..8e69775 100644
  	local args = ""
  
 +	if v.iso ~= nil then
-+		-- Reading it shows its progress, and it has its own menus.
-+		loader.perform("boot-video text")
-+		require("screen").clear()
++		-- No text, unless it doesn't start: the caller shows that.
++		loader.perform("boot-video leave")
++		splash()
++		show()
 +		if chosen then
 +			require("iso").remember(v.iso)
 +		end
@@ -7630,7 +7654,7 @@ index 92b8f73..8e69775 100644
  	if sel ~= 1 then
  		loader.setenv("vfs.root.mountfrom", v.be)
  		loader.setenv("currdev", v.be .. ":")
-@@ -264,67 +466,167 @@ end
+@@ -264,67 +467,167 @@ end
  -- Show the Startup Manager.  With secs, it counts down and starts the
  -- usual version at zero unless a key is pressed first.  Returns only when
  -- Esc asks for the prompt (or there is nothing to choose); a choice boots.
@@ -7817,7 +7841,7 @@ index 92b8f73..8e69775 100644
  				-- The boot failed: back to the prompt with its message.
  				loader.perform("boot-video text")
  				return true
-@@ -342,4 +644,94 @@ function startup.run(secs)
+@@ -342,4 +645,94 @@ function startup.run(secs)
  	end
  end
  
