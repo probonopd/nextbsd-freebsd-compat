@@ -406,7 +406,7 @@ A disk with images and no system of its own starts one of them by itself:
   or almost any other), and Esc the loader prompt.
 
 The choice is kept in `/boot/isoboot.last` (`nextbsd_iso_last`), a file of
-512 bytes that whoever makes the disk has to put there, on UFS: the loader
+512 bytes that whoever makes the disk has to put there, on UFS or FAT: the loader
 can write over a file, but not make one. Without it nothing is remembered.
 
 `scripts/make-iso-disk.sh` makes such a disk on NextBSD or Linux, on a USB
@@ -456,6 +456,10 @@ writing too:
 
 Nothing stops the running image from being deleted, moved or written over
 there, which takes the system's disc away from it.
+
+On a disk with sectors of 4096 bytes (some NVMe SSDs), FreeBSD and NextBSD
+images work. Linux images probably don't: Linux can't mount a disc's file
+system from a partition with sectors that large. That isn't tested.
 
 For a system that isn't in the table, `isoboot` says that it may not find
 its disc, and starts it. **Windows** installers are such a case, and don't

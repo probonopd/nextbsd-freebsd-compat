@@ -43,7 +43,7 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/efi/loader/isoboot_bsd.c     | 471 ++++++++++++++++++
  stand/efi/loader/isoboot_disc.c    | 743 ++++++++++++++++++++++++++++
  stand/efi/loader/isoboot_disc.h    | 122 +++++
- stand/efi/loader/isoboot_freebsd.c | 308 ++++++++++++
+ stand/efi/loader/isoboot_freebsd.c | 365 ++++++++++++++
  stand/efi/loader/isoboot_initrd.c  | 733 ++++++++++++++++++++++++++++
  stand/efi/loader/isoboot_linux.c   | 963 +++++++++++++++++++++++++++++++++++++
  stand/efi/loader/isoboot_openbsd.c | 227 +++++++++
@@ -51,7 +51,7 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/efi/loader/isoboot_xz.h      |  68 +++
  stand/images/Makefile              |   3 +-
  stand/libsa/Makefile               |   2 +-
- stand/libsa/dosfs.c                |  36 ++
+ stand/libsa/dosfs.c                |  94 +++-
  stand/libsa/exfat.c                | 499 +++++++++++++++++++
  stand/libsa/stand.h                |   9 +
  stand/libsa/ufs.c                  |  37 ++
@@ -60,7 +60,7 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/lua/iso.lua                  | 222 +++++++++
  stand/lua/loader.lua               |  23 +-
  stand/lua/startup.lua              | 125 ++++-
- 25 files changed, 5261 insertions(+), 16 deletions(-)
+ 25 files changed, 5375 insertions(+), 17 deletions(-)
 
 diff --git a/stand/common/gfx_fb.c b/stand/common/gfx_fb.c
 index d2d0e7e..486f2ca 100644
@@ -2047,10 +2047,10 @@ index 0000000..77b2518
 +#endif /* _ISOBOOT_DISC_H_ */
 diff --git a/stand/efi/loader/isoboot_freebsd.c b/stand/efi/loader/isoboot_freebsd.c
 new file mode 100644
-index 0000000..4981c18
+index 0000000..7fd7620
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_freebsd.c
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,365 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -2123,6 +2123,59 @@ index 0000000..4981c18
 +	return (i);
 +}
 +
++/*
++ * A disk whose sectors are larger than the disc's (4096 bytes) can't read
++ * every sector of the disc alone: read the whole ones into memory, and copy
++ * from there what was asked for.
++ */
++static void
++nbiso_bounced(struct bio *cbp)
++{
++	size_t len = (uintptr_t)cbp->bio_caller2;
++
++	if (cbp->bio_error == 0 && cbp->bio_completed != cbp->bio_length)
++		cbp->bio_error = EIO;
++	if (cbp->bio_error == 0)
++		memcpy(cbp->bio_caller1, cbp->bio_data + cbp->bio_cflags, len);
++	free(cbp->bio_data, M_TEMP);
++	cbp->bio_completed = cbp->bio_error == 0 ? len : 0;
++	g_std_done(cbp);
++}
++
++static bool
++nbiso_bounce(struct bio *cbp, u_int sector)
++{
++	off_t skip = cbp->bio_offset % sector;
++	off_t len = roundup(skip + cbp->bio_length, sector);
++	void *buf;
++
++	if (skip == 0 && len == cbp->bio_length)
++		return (true);
++	buf = malloc(len, M_TEMP, M_NOWAIT);
++	if (buf == NULL)
++		return (false);
++	cbp->bio_caller1 = cbp->bio_data;
++	cbp->bio_caller2 = (void *)(uintptr_t)cbp->bio_length;
++	cbp->bio_cflags = skip;
++	cbp->bio_data = buf;
++	cbp->bio_offset -= skip;
++	cbp->bio_length = len;
++	cbp->bio_done = nbiso_bounced;
++	return (true);
++}
++
++static void
++nbiso_drop(struct bio_queue_head *queue)
++{
++	struct bio *cbp;
++
++	while ((cbp = bioq_takefirst(queue)) != NULL) {
++		if (cbp->bio_done == nbiso_bounced)
++			free(cbp->bio_data, M_TEMP);
++		g_destroy_bio(cbp);
++	}
++}
++
 +static void
 +nbiso_start(struct bio *bp)
 +{
@@ -2153,16 +2206,13 @@ index 0000000..4981c18
 +	for (done = 0; done < bp->bio_length; done += len, off = 0, i++) {
 +		cbp = g_clone_bio(bp);
 +		if (cbp == NULL) {
-+			while ((cbp = bioq_takefirst(&queue)) != NULL)
-+				g_destroy_bio(cbp);
-+			while ((cbp = bioq_takefirst(&zeros)) != NULL)
-+				g_destroy_bio(cbp);
++			nbiso_drop(&queue);
++			nbiso_drop(&zeros);
 +			g_io_deliver(bp, ENOMEM);
 +			return;
 +		}
 +		len = MIN(bp->bio_length - done,
 +		    (off_t)nbiso_map->ext[i].len - off);
-+		/* A disk's sectors can be larger than what is left. */
 +		cbp->bio_done = g_std_done;
 +		cbp->bio_offset = nbiso_map->ext[i].off + off;
 +		cbp->bio_length = len;
@@ -2175,6 +2225,14 @@ index 0000000..4981c18
 +		} else
 +			cbp->bio_data += done;
 +		cbp->bio_to = cp->provider;
++		if (nbiso_map->ext[i].off != ISOBOOT_HOLE &&
++		    !nbiso_bounce(cbp, cp->provider->sectorsize)) {
++			g_destroy_bio(cbp);
++			nbiso_drop(&queue);
++			nbiso_drop(&zeros);
++			g_io_deliver(bp, ENOMEM);
++			return;
++		}
 +		bioq_insert_tail(nbiso_map->ext[i].off == ISOBOOT_HOLE ?
 +		    &zeros : &queue, cbp);
 +	}
@@ -2295,12 +2353,11 @@ index 0000000..4981c18
 +	nbiso_found = true;
 +	newpp = g_new_providerf(gp, "nbiso");
 +	newpp->mediasize = rounddown(nbiso_map->size, SECTOR);
-+	newpp->sectorsize = MAX(SECTOR, pp->sectorsize);
-+	newpp->mediasize -= newpp->mediasize % newpp->sectorsize;
++	newpp->sectorsize = SECTOR;	/* cd9660 takes no larger ones */
 +	if (nbiso_map->nextents == 1)
 +		newpp->flags |= G_PF_DIRECT_SEND | G_PF_DIRECT_RECEIVE;
-+	/* The zeros are written through an address. */
-+	if (!nbiso_holes)
++	/* The zeros and the copies are written through an address. */
++	if (!nbiso_holes && pp->sectorsize <= SECTOR)
 +		newpp->flags |= pp->flags & G_PF_ACCEPT_UNMAPPED;
 +	g_error_provider(newpp, 0);
 +	printf("nbiso: the disc is in %s, %ju MB in %ju piece%s\n", pp->name,
@@ -4468,13 +4525,85 @@ index a0bc47f..64b7c4c 100644
  SRCS+=	pkgfs.c
  
 diff --git a/stand/libsa/dosfs.c b/stand/libsa/dosfs.c
-index 38610d9..b8c606a 100644
+index 38610d9..d1d2786 100644
 --- a/stand/libsa/dosfs.c
 +++ b/stand/libsa/dosfs.c
-@@ -963,6 +963,42 @@ fatget(DOS_FS *fs, u_int *c)
+@@ -53,6 +53,8 @@ static dos_mnt_list_t mnt_list = STAILQ_HEAD_INITIALIZER(mnt_list);
+ static int	dos_open(const char *path, struct open_file *fd);
+ static int	dos_close(struct open_file *fd);
+ static int	dos_read(struct open_file *fd, void *buf, size_t size, size_t *resid);
++static int	dos_write(struct open_file *fd, const void *buf, size_t size,
++    size_t *resid);
+ static off_t	dos_seek(struct open_file *fd, off_t offset, int whence);
+ static int	dos_stat(struct open_file *fd, struct stat *sb);
+ static int	dos_readdir(struct open_file *fd, struct dirent *d);
+@@ -65,7 +67,7 @@ struct fs_ops dosfs_fsops = {
+ 	.fo_open = dos_open,
+ 	.fo_close = dos_close,
+ 	.fo_read = dos_read,
+-	.fo_write = null_write,
++	.fo_write = dos_write,
+ 	.fo_seek = dos_seek,
+ 	.fo_stat = dos_stat,
+ 	.fo_readdir = dos_readdir,
+@@ -963,6 +965,96 @@ fatget(DOS_FS *fs, u_int *c)
  	return (0);
  }
  
++/*
++ * NextBSD: write over what a file has already, as ufs_write() does.  It
++ * can't make the file larger, and leaves its time as it is.
++ */
++static int
++dos_write(struct open_file *fd, const void *buf, size_t nbyte, size_t *resid)
++{
++	DOS_FILE *f = (DOS_FILE *)fd->f_fsdata;
++	DOS_FS *fs = f->fs;
++	const char *p = buf;
++	uint64_t off;
++	size_t left, n, rsize, secsiz, skip;
++	daddr_t lsec;
++	u_int c, i;
++	int err = 0;
++
++	if (f->de.attr & FA_DIR)
++		return (EISDIR);
++	secsiz = secbyt(fs, 1);
++	left = MIN(nbyte, cv4(f->de.size) - (size_t)f->offset);
++	nbyte -= left;
++	while (left > 0) {
++		c = stclus(fs->fatsz, &f->de);
++		for (i = bytblk(fs, f->offset); i > 0 && okclus(fs, c); i--)
++			if ((err = fatget(fs, &c)) != 0)
++				goto out;
++		if (!okclus(fs, c)) {
++			err = EINVAL;
++			break;
++		}
++		off = blkoff(fs, (uint64_t)c) + (f->offset & (fs->bsize - 1));
++		skip = off & (secsiz - 1);
++		lsec = bytsec(fs, off - skip);
++		n = MIN(secsiz - skip, left);
++		if ((err = ioget(fs, lsec, fs->secbuf, secsiz)) != 0)
++			break;
++		memcpy(fs->secbuf + skip, p, n);
++		err = (fs->fd->f_dev->dv_strategy)(fs->fd->f_devdata, F_WRITE,
++		    secbyt(fs, lsec) >> 9, secsiz, fs->secbuf, &rsize);
++		if (err == 0 && rsize != secsiz)
++			err = EIO;
++		if (err != 0)
++			break;
++		f->offset += n;
++		f->c = c;
++		p += n;
++		left -= n;
++	}
++out:
++	if (resid != NULL)
++		*resid = nbyte + left;
++	return (err);
++}
++
 +/*
 + * NextBSD: call back with each run of an open file's data on the device
 + * (byte offset and length), in file order, for isoboot.
@@ -5192,7 +5321,7 @@ index ad1d210..4e54943 100644
  function cli.boot(...)
 diff --git a/stand/lua/iso.lua b/stand/lua/iso.lua
 new file mode 100644
-index 0000000..ae2d58b
+index 0000000..d0a6618
 --- /dev/null
 +++ b/stand/lua/iso.lua
 @@ -0,0 +1,222 @@
@@ -5345,7 +5474,7 @@ index 0000000..ae2d58b
 +
 +-- The image chosen last is kept in a file, without its device, which has
 +-- another name on another computer.  The loader can only write over what a
-+-- file on UFS has already: whoever makes the disk makes the file, of LAST
++-- file on UFS or FAT has already: whoever makes the disk makes the file, of LAST
 +-- bytes, and without it nothing is remembered.
 +local LAST = 512
 +
