@@ -414,9 +414,13 @@ firmware keeps it for the loader; not all do, and none before it has started
 the keyboard. On a disk with a system, Space at that moment opens the Startup
 Manager as Option does.
 
-The Startup Manager has no hints and no colours: left and right choose,
-Return starts, Esc opens the loader prompt, and V or S is brighter (darker on
-grey) while it is on. A name too long for its tile is shown whole below. Its
+The Startup Manager has no words but the names, and no colours but in an
+image's own icon. Left and right choose, Return starts, and Esc opens the
+loader prompt. The countdown is a ring around the button that empties, with a
+keyboard at the bottom of the screen: any key stops it. There, too, are V with
+lines of text (verbose) and S with a person (single-user), filled when on, and
+a magnifier while other disks are searched. `scripts/startup-symbols.py`
+draws them. A name too long for its tile is shown whole below the button. Its
 text is in X.Org's Helvetica (`font-adobe-100dpi`),
 14 and 18 points, or 24 on a screen with twice the pixels.
 `scripts/helvetica-lua.py` makes `stand/lua/helvetica*.lua` from it; its
