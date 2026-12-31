@@ -31,6 +31,9 @@ it still took 3 seconds or more, it says what they went to.  Its text is in
 X.Org's Helvetica, and dark on the grey boot splash, whose colour now is
 #BEBEBE as in the kernel and in LoginWindow.
 
+An image with a /.VolumeIcon.icns or /.VolumeIcon.png on its ISO 9660 file
+system is shown with that.  It is read while the choice is on the screen.
+
 New: the isoboot command, stand/lua/iso.lua, which finds the images for it
 and for the Startup Manager, and exFAT (read-only) in libsa.
 
@@ -45,14 +48,15 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/common/gfx_fb.c              |   3 +-
  stand/common/nbsd_boot_video.h     |   2 +-
  stand/efi/libefi/efi_console.c     |  35 +-
- stand/efi/loader/Makefile          |  88 ++++
+ stand/efi/loader/Makefile          |  90 ++++
  stand/efi/loader/conf.c            |   1 +
  stand/efi/loader/isoboot.c         | 420 ++++++++++++++++
  stand/efi/loader/isoboot.h         |  67 +++
  stand/efi/loader/isoboot_bsd.c     | 471 ++++++++++++++++++
- stand/efi/loader/isoboot_disc.c    | 743 ++++++++++++++++++++++++++++
- stand/efi/loader/isoboot_disc.h    | 122 +++++
+ stand/efi/loader/isoboot_disc.c    | 746 ++++++++++++++++++++++++++++
+ stand/efi/loader/isoboot_disc.h    | 123 +++++
  stand/efi/loader/isoboot_freebsd.c | 365 ++++++++++++++
+ stand/efi/loader/isoboot_icon.c    | 508 +++++++++++++++++++
  stand/efi/loader/isoboot_initrd.c  | 733 ++++++++++++++++++++++++++++
  stand/efi/loader/isoboot_linux.c   | 963 +++++++++++++++++++++++++++++++++++++
  stand/efi/loader/isoboot_openbsd.c | 227 +++++++++
@@ -72,8 +76,8 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/lua/helvetica24.lua          | 214 +++++++++
  stand/lua/iso.lua                  | 258 ++++++++++
  stand/lua/loader.lua               |  25 +-
- stand/lua/startup.lua              | 363 ++++++++++++--
- 31 files changed, 6296 insertions(+), 64 deletions(-)
+ stand/lua/startup.lua              | 391 +++++++++++++--
+ 32 files changed, 6836 insertions(+), 66 deletions(-)
 
 diff --git a/stand/common/gfx_fb.c b/stand/common/gfx_fb.c
 index d2d0e7e..c0abb2b 100644
@@ -183,16 +187,17 @@ index e122eae..3db06ae 100644
  	 * Some EFI implementation (u-boot for example) do not support
  	 * WaitForKey().
 diff --git a/stand/efi/loader/Makefile b/stand/efi/loader/Makefile
-index 567c6a6..e52a5e8 100644
+index 567c6a6..8d9a2bb 100644
 --- a/stand/efi/loader/Makefile
 +++ b/stand/efi/loader/Makefile
-@@ -24,6 +24,13 @@ SRCS=	autoload.c \
+@@ -24,6 +24,14 @@ SRCS=	autoload.c \
  	copy.c \
  	efi_main.c \
  	framebuffer.c \
 +	isoboot.c \
 +	isoboot_bsd.c \
 +	isoboot_disc.c \
++	isoboot_icon.c \
 +	isoboot_initrd.c \
 +	xz_crc32.c \
 +	xz_dec_lzma2.c \
@@ -200,7 +205,7 @@ index 567c6a6..e52a5e8 100644
  	main.c \
  	self_reloc.c \
  	vers.c \
-@@ -51,6 +58,87 @@ CFLAGS.gfx_fb.c += -I${SRCTOP}/sys/cddl/contrib/opensolaris/common/lz4
+@@ -51,6 +59,88 @@ CFLAGS.gfx_fb.c += -I${SRCTOP}/sys/cddl/contrib/opensolaris/common/lz4
  CFLAGS.gfx_fb.c += -I${SRCTOP}/contrib/pnglite
  CFLAGS.gfx_fb.c += ${ZLIB_CFLAGS}
  
@@ -212,6 +217,7 @@ index 567c6a6..e52a5e8 100644
 +CFLAGS.${f} +=	-D__FREEBSD_XZ_CONFIG_H__ -include isoboot_xz.h ${ISOBOOT_XZ} \
 +		-I${SYSDIR} -I${SYSDIR}/contrib/xz-embedded/linux/lib/xz
 +.endfor
++CFLAGS.isoboot_icon.c += ${ZLIB_CFLAGS} -I${SRCTOP}/sys/teken -I${SRCTOP}/contrib/pnglite
 +CFLAGS.isoboot_initrd.c += ${ZLIB_CFLAGS} ${ZSTD_CFLAGS} ${ISOBOOT_XZ}
 +
 +# What isoboot adds to an image is built here, too, for its system and not
@@ -1278,10 +1284,10 @@ index 0000000..84e16c3
 +}
 diff --git a/stand/efi/loader/isoboot_disc.c b/stand/efi/loader/isoboot_disc.c
 new file mode 100644
-index 0000000..df51490
+index 0000000..9ffc09f
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_disc.c
-@@ -0,0 +1,743 @@
+@@ -0,0 +1,746 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -1426,6 +1432,9 @@ index 0000000..df51490
 +	}
 +	if (len == 0)
 +		return (0);
++	if (m == NULL)
++		return (lseek(d->fd, off, SEEK_SET) == (off_t)off &&
++		    read(d->fd, p, len) == (ssize_t)len ? 0 : EIO);
 +	at = off;
 +	for (i = 0; i < m->nextents && len > 0; i++) {
 +		if (at >= m->ext[i].len) {
@@ -2027,10 +2036,10 @@ index 0000000..df51490
 +}
 diff --git a/stand/efi/loader/isoboot_disc.h b/stand/efi/loader/isoboot_disc.h
 new file mode 100644
-index 0000000..77b2518
+index 0000000..7b22281
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_disc.h
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,123 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -2102,7 +2111,8 @@ index 0000000..77b2518
 +struct isodisc {
 +	/* The image, on its disk. */
 +	EFI_BLOCK_IO	*raw;
-+	struct isoboot_map *map;
++	struct isoboot_map *map;	/* or NULL: read the open file */
++	int		fd;
 +	size_t		maplen;
 +	uint8_t		*bounce;	/* aligned, in bouncemem */
 +	uint8_t		*bouncemem;
@@ -2524,6 +2534,520 @@ index 0000000..7fd7620
 +SYSINIT(g_nbisomodule, SI_SUB_DRIVERS, SI_ORDER_THIRD, module_register_init,
 +    &nbiso_mod);
 +MODULE_VERSION(g_nbiso, 0);
+diff --git a/stand/efi/loader/isoboot_icon.c b/stand/efi/loader/isoboot_icon.c
+new file mode 100644
+index 0000000..3e447a1
+--- /dev/null
++++ b/stand/efi/loader/isoboot_icon.c
+@@ -0,0 +1,508 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 The NextBSD Project
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++/*
++ * NextBSD: a disc image's own icon for the Startup Manager, as a disk has it
++ * on a Mac: /.VolumeIcon.icns, or else /.VolumeIcon.png, on its ISO 9660
++ * file system.
++ *
++ * Neither is unpacked in memory.  The PNG is inflated a row at a time, and
++ * each row added to the icon in the size that is drawn.  An .icns file is a
++ * list of images; those that are PNGs are looked at, which newer ones have
++ * from 128 pixels on.
++ *
++ * The image is somebody else's: nothing in it is trusted.
++ */
++
++#include <sys/param.h>
++#include <sys/endian.h>
++#include <sys/stat.h>
++
++#include <stand.h>
++#include <bootstrap.h>
++#include <zlib.h>
++
++#include <efi.h>
++#include <gfx_fb.h>
++
++#include "isoboot_disc.h"
++
++#define	ICON_MAX	256		/* drawn */
++#define	PNG_MAX		2048		/* in the file */
++#define	ICNS_ENTRIES	64
++#define	CACHED		64
++
++static const uint8_t png_sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 26, '\n' };
++
++struct input {
++	struct isodisc	*d;
++	uint64_t	off;
++	uint64_t	end;
++	size_t		pos;
++	size_t		len;
++	uint8_t		buf[8192];
++};
++
++/* What a PNG has, and the icon it is made into. */
++struct decode {
++	uint32_t	w, h;		/* in the file */
++	int		depth, type, chans, bpp;
++	size_t		rowlen;
++	uint8_t		pal[256][4];
++	uint32_t	size;		/* the icon's */
++	uint32_t	tw, th, tx, ty;	/* the picture in it */
++	uint64_t	(*sum)[4];	/* r, g, b by their alpha; alpha */
++};
++
++static bool
++input_get(struct input *in, void *to, size_t len)
++{
++	uint8_t *p = to;
++	size_t n;
++
++	while (len > 0) {
++		if (in->pos == in->len) {
++			if (in->off >= in->end)
++				return (false);
++			n = MIN(sizeof(in->buf), in->end - in->off);
++			if (isodisc_image(in->d, in->off, in->buf, n) != 0)
++				return (false);
++			in->off += n;
++			in->len = n;
++			in->pos = 0;
++		}
++		n = MIN(len, in->len - in->pos);
++		if (p != NULL) {
++			memcpy(p, in->buf + in->pos, n);
++			p += n;
++		}
++		in->pos += n;
++		len -= n;
++	}
++	return (true);
++}
++
++/* The size of the PNG that starts at off, or 0. */
++static uint32_t
++png_width(struct isodisc *d, uint64_t off, uint64_t len)
++{
++	uint8_t head[24];
++
++	if (len < sizeof(head) ||
++	    isodisc_image(d, off, head, sizeof(head)) != 0 ||
++	    memcmp(head, png_sig, sizeof(png_sig)) != 0)
++		return (0);
++	return (be32dec(head + 16));
++}
++
++/* The smallest PNG in an .icns file that is large enough, or the largest. */
++static bool
++icns_choose(struct isodisc *d, struct isofile *f, uint32_t size)
++{
++	uint8_t head[8];
++	uint64_t off, end;
++	uint32_t best = 0, len, w;
++	int i;
++
++	if (f->size < 16 || isodisc_image(d, f->off, head, 8) != 0 ||
++	    memcmp(head, "icns", 4) != 0)
++		return (false);
++	off = f->off + 8;
++	end = f->off + MIN(f->size, be32dec(head + 4));
++	f->size = 0;
++	for (i = 0; i < ICNS_ENTRIES && off + 8 <= end; i++, off += len) {
++		if (isodisc_image(d, off, head, 8) != 0)
++			break;
++		len = be32dec(head + 4);
++		if (len < 8 || len > end - off)
++			break;
++		w = png_width(d, off + 8, len - 8);
++		if (w == 0 || w > PNG_MAX)
++			continue;
++		if (best == 0 || (best < size ? w > best :
++		    w >= size && w < best)) {
++			best = w;
++			f->off = off + 8;
++			f->size = len - 8;
++		}
++	}
++	return (best != 0);
++}
++
++static bool
++png_header(struct decode *p, const uint8_t *ihdr)
++{
++	static const int chans[7] = { 1, 0, 3, 1, 2, 0, 4 };
++
++	p->w = be32dec(ihdr);
++	p->h = be32dec(ihdr + 4);
++	p->depth = ihdr[8];
++	p->type = ihdr[9];
++	if (p->w == 0 || p->w > PNG_MAX || p->h == 0 || p->h > PNG_MAX ||
++	    p->type > 6 || (p->chans = chans[p->type]) == 0 ||
++	    ihdr[10] != 0 || ihdr[11] != 0 || ihdr[12] != 0)
++		return (false);
++	switch (p->depth) {
++	case 1: case 2: case 4:
++		if (p->type != 0 && p->type != 3)
++			return (false);
++		break;
++	case 8:
++		break;
++	case 16:
++		if (p->type == 3)
++			return (false);
++		break;
++	default:
++		return (false);
++	}
++	p->rowlen = howmany((size_t)p->w * p->chans * p->depth, 8);
++	p->bpp = MAX(1, p->chans * p->depth / 8);
++	/* A smaller one stays as it is, in the middle. */
++	p->tw = p->w;
++	p->th = p->h;
++	if (p->w > p->size || p->h > p->size) {
++		if (p->w >= p->h) {
++			p->tw = p->size;
++			p->th = MAX(1, p->h * p->size / p->w);
++		} else {
++			p->th = p->size;
++			p->tw = MAX(1, p->w * p->size / p->h);
++		}
++	}
++	p->tx = (p->size - p->tw) / 2;
++	p->ty = (p->size - p->th) / 2;
++	return (true);
++}
++
++/* 9.2: what the row's bytes are, given the row above. */
++static bool
++png_unfilter(int filter, uint8_t *row, const uint8_t *up, size_t len, int bpp)
++{
++	size_t i;
++	int a, b, c, pa, pb, pc;
++
++	for (i = 0; i < len; i++) {
++		a = i >= (size_t)bpp ? row[i - bpp] : 0;
++		b = up[i];
++		c = i >= (size_t)bpp ? up[i - bpp] : 0;
++		switch (filter) {
++		case 0:
++			return (true);
++		case 1:
++			row[i] += a;
++			break;
++		case 2:
++			row[i] += b;
++			break;
++		case 3:
++			row[i] += (a + b) / 2;
++			break;
++		case 4:
++			pa = abs(b - c);
++			pb = abs(a - c);
++			pc = abs(a + b - 2 * c);
++			row[i] += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
++			break;
++		default:
++			return (false);
++		}
++	}
++	return (true);
++}
++
++/* Channel c of pixel x, in 8 bits; an index stays one. */
++static uint8_t
++png_sample(const struct decode *p, const uint8_t *row, uint32_t x, int c)
++{
++	size_t i = (size_t)x * p->chans + c;
++	uint8_t v;
++
++	if (p->depth == 8)
++		return (row[i]);
++	if (p->depth == 16)
++		return (row[i * 2]);
++	v = row[i * p->depth / 8] >> (8 - p->depth - i * p->depth % 8);
++	v &= (1 << p->depth) - 1;
++	return (p->type == 3 ? v : v * 255 / ((1 << p->depth) - 1));
++}
++
++/*
++ * Add row y to the icon.  A pixel of the file covers tw units of the icon's
++ * width, where one of the icon's has w; likewise down.  So every weight is a
++ * whole number, and those of a pixel of the icon are w * h together.
++ */
++static void
++png_add(struct decode *p, const uint8_t *row, uint32_t y)
++{
++	uint64_t (*s)[4], wt;
++	uint32_t c, x, X, Y, x0, x1, y0, y1, wx, wy;
++	uint8_t px[4];
++
++	y0 = y * p->th;
++	y1 = y0 + p->th;
++	for (x = 0; x < p->w; x++) {
++		switch (p->type) {
++		case 3:
++			memcpy(px, p->pal[png_sample(p, row, x, 0)], 4);
++			break;
++		case 0:
++		case 4:
++			px[0] = px[1] = px[2] = png_sample(p, row, x, 0);
++			px[3] = p->type == 4 ? png_sample(p, row, x, 1) : 255;
++			break;
++		default:
++			for (c = 0; c < 3; c++)
++				px[c] = png_sample(p, row, x, c);
++			px[3] = p->type == 6 ? png_sample(p, row, x, 3) : 255;
++			break;
++		}
++		if (px[3] == 0)
++			continue;
++		x0 = x * p->tw;
++		x1 = x0 + p->tw;
++		for (Y = y0 / p->h; Y < p->th && Y * p->h < y1; Y++) {
++			wy = MIN(y1, (Y + 1) * p->h) - MAX(y0, Y * p->h);
++			for (X = x0 / p->w; X < p->tw && X * p->w < x1; X++) {
++				wx = MIN(x1, (X + 1) * p->w) -
++				    MAX(x0, X * p->w);
++				wt = (uint64_t)wx * wy * px[3];
++				s = &p->sum[(p->ty + Y) * p->size + p->tx + X];
++				(*s)[0] += wt * px[0];
++				(*s)[1] += wt * px[1];
++				(*s)[2] += wt * px[2];
++				(*s)[3] += wt;
++			}
++		}
++	}
++}
++
++/* The PNG at f as size * size pixels of r, g, b and alpha. */
++static uint8_t *
++png_icon(struct isodisc *d, const struct isofile *f, uint32_t size)
++{
++	struct decode *p;
++	struct input *in;
++	uint8_t chunk[8], ihdr[13], sig[8], *out = NULL, *t;
++	uint8_t *rows = NULL, *row = NULL, *up = NULL;
++	uint8_t data[1024];
++	uint64_t *s;
++	z_stream zs;
++	uint32_t i, k, len, n, y = 0;
++	bool started = false, ok = false;
++	int rc;
++
++	p = calloc(1, sizeof(*p));
++	in = calloc(1, sizeof(*in));
++	if (p == NULL || in == NULL)
++		goto done;
++	in->d = d;
++	in->off = f->off;
++	in->end = f->off + f->size;
++	p->size = size;
++	memset(p->pal, 255, sizeof(p->pal));
++	if (!input_get(in, sig, 8) || memcmp(sig, png_sig, 8) != 0 ||
++	    !input_get(in, chunk, 8) || be32dec(chunk) != sizeof(ihdr) ||
++	    memcmp(chunk + 4, "IHDR", 4) != 0 ||
++	    !input_get(in, ihdr, sizeof(ihdr)) || !input_get(in, NULL, 4) ||
++	    !png_header(p, ihdr))
++		goto done;
++	p->sum = isoboot_bigalloc(size * size * sizeof(*p->sum));
++	rows = calloc(2, p->rowlen + 1);	/* each with its filter */
++	if (p->sum == NULL || rows == NULL)
++		goto done;
++	memset(p->sum, 0, size * size * sizeof(*p->sum));
++	row = rows;
++	up = rows + p->rowlen + 1;
++	memset(&zs, 0, sizeof(zs));
++	if (inflateInit(&zs) != Z_OK)
++		goto done;
++	started = true;
++	zs.next_out = row;
++	zs.avail_out = p->rowlen + 1;
++
++	while (!ok) {
++		if (!input_get(in, chunk, 8))
++			goto done;
++		len = be32dec(chunk);
++		if (memcmp(chunk + 4, "PLTE", 4) == 0 && len <= 768) {
++			for (i = 0; i < len / 3; i++)
++				if (!input_get(in, p->pal[i], 3))
++					goto done;
++			len %= 3;
++		} else if (memcmp(chunk + 4, "tRNS", 4) == 0 &&
++		    p->type == 3 && len <= 256) {
++			for (i = 0; i < len; i++)
++				if (!input_get(in, &p->pal[i][3], 1))
++					goto done;
++			len = 0;
++		} else if (memcmp(chunk + 4, "IEND", 4) == 0)
++			goto done;
++		else if (memcmp(chunk + 4, "IDAT", 4) != 0) {
++			if (len > in->end - f->off)
++				goto done;
++		} else while (len > 0 && !ok) {
++			n = MIN(len, sizeof(data));
++			if (!input_get(in, data, n))
++				goto done;
++			len -= n;
++			zs.next_in = data;
++			zs.avail_in = n;
++			for (;;) {
++				rc = inflate(&zs, Z_NO_FLUSH);
++				if (rc != Z_OK && rc != Z_STREAM_END &&
++				    rc != Z_BUF_ERROR)
++					goto done;
++				if (zs.avail_out != 0) {
++					if (rc == Z_STREAM_END)
++						goto done;
++					break;
++				}
++				if (!png_unfilter(row[0], row + 1, up + 1,
++				    p->rowlen, p->bpp))
++					goto done;
++				png_add(p, row + 1, y);
++				if (++y == p->h) {
++					ok = true;
++					break;
++				}
++				t = row;
++				row = up;
++				up = t;
++				zs.next_out = row;
++				zs.avail_out = p->rowlen + 1;
++			}
++		}
++		if (!ok && !input_get(in, NULL, (size_t)len + 4))
++			goto done;
++	}
++
++	if ((out = calloc(size, size * 4)) == NULL)
++		goto done;
++	for (i = 0; i < size * size; i++) {
++		s = p->sum[i];
++		if (s[3] == 0)
++			continue;
++		for (k = 0; k < 3; k++)
++			out[i * 4 + k] = (s[k] + s[3] / 2) / s[3];
++		out[i * 4 + 3] = s[3] / ((uint64_t)p->w * p->h);
++	}
++done:
++	if (started)
++		(void)inflateEnd(&zs);
++	free(rows);
++	if (p != NULL)
++		isoboot_bigfree(p->sum);
++	free(p);
++	free(in);
++	return (out);
++}
++
++/* The icon of the image file, or NULL. */
++static uint8_t *
++image_icon(const char *name, uint32_t size)
++{
++	struct isodisc *d;
++	struct isofile f;
++	struct stat st;
++	uint8_t *out = NULL;
++
++	if ((d = calloc(1, sizeof(*d))) == NULL)
++		return (NULL);
++	/* Through the file system: only starting it needs the disk's blocks. */
++	if ((d->fd = open(name, O_RDONLY)) < 0) {
++		free(d);
++		return (NULL);
++	}
++	if (fstat(d->fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
++		d->image = st.st_size;
++		if (isodisc_find(d, ".VolumeIcon.icns", &f) &&
++		    icns_choose(d, &f, size))
++			out = png_icon(d, &f, size);
++		if (out == NULL && isodisc_find(d, ".VolumeIcon.png", &f))
++			out = png_icon(d, &f, size);
++	}
++	close(d->fd);
++	isodisc_free(d);
++	free(d);
++	return (out);
++}
++
++/* Those that were looked for, with NULL if there is none. */
++static struct {
++	char		*name;
++	uint32_t	size;
++	uint8_t		*pixels;
++} cache[CACHED];
++static int ncached;
++
++COMMAND_SET(isoicon, "isoicon", NULL, command_isoicon);
++
++/*
++ * isoicon load file size: whether it has an icon, which is kept
++ * isoicon draw file size x y: draw it if it was loaded
++ */
++static int
++command_isoicon(int argc, char *argv[])
++{
++	png_t png;
++	uint32_t size, x, y;
++	int i;
++
++	command_errmsg = "no icon";
++	if (argc < 4)
++		return (CMD_ERROR);
++	size = strtoul(argv[3], NULL, 0);
++	if (size < 16 || size > ICON_MAX)
++		return (CMD_ERROR);
++	for (i = 0; i < ncached; i++)
++		if (cache[i].size == size && strcmp(cache[i].name, argv[2]) == 0)
++			break;
++	if (strcmp(argv[1], "load") == 0) {
++		if (i == CACHED)
++			return (CMD_ERROR);
++		if (i == ncached) {
++			if ((cache[i].name = strdup(argv[2])) == NULL)
++				return (CMD_ERROR);
++			cache[i].size = size;
++			cache[i].pixels = image_icon(argv[2], size);
++			ncached++;
++		}
++		return (cache[i].pixels != NULL ? CMD_OK : CMD_ERROR);
++	}
++	if (argc != 6 || i == ncached || cache[i].pixels == NULL)
++		return (CMD_ERROR);
++	x = strtoul(argv[4], NULL, 0);
++	y = strtoul(argv[5], NULL, 0);
++	memset(&png, 0, sizeof(png));
++	png.width = png.height = size;
++	png.bpp = 4;
++	png.color_type = PNG_TRUECOLOR_ALPHA;
++	png.image = cache[i].pixels;
++	return (gfx_fb_putimage(&png, x, y, x + size, y + size,
++	    FL_PUTIMAGE_NOSCROLL) == 0 ? CMD_OK : CMD_ERROR);
++}
 diff --git a/stand/efi/loader/isoboot_initrd.c b/stand/efi/loader/isoboot_initrd.c
 new file mode 100644
 index 0000000..f76e9c1
@@ -6446,7 +6970,7 @@ index 2880c09..4e55a93 100644
  else
  	-- Load kernel/modules before we go
 diff --git a/stand/lua/startup.lua b/stand/lua/startup.lua
-index 92b8f73..8db0c51 100644
+index 92b8f73..6b0c2d3 100644
 --- a/stand/lua/startup.lua
 +++ b/stand/lua/startup.lua
 @@ -16,9 +16,13 @@
@@ -6524,7 +7048,7 @@ index 92b8f73..8db0c51 100644
  -- The usual boot splash, for the moment between a choice and the
  -- kernel's first paint, as loader.lua paints it.
  local function splash()
-@@ -96,21 +138,85 @@ local function splash()
+@@ -96,22 +138,104 @@ local function splash()
  	end
  end
  
@@ -6582,10 +7106,8 @@ index 92b8f73..8db0c51 100644
 +
 +local function centred(str, cx, y, color, font)
 +	text(str, cx - width(str, font) // 2, y, color, font)
- end
- 
--local function centred(str, cx, y, color, fw)
--	text(str, cx - (#str * fw) // 2, y, color)
++end
++
 +-- As much of a name as there is room for.
 +local function fitted(str, room, font)
 +	str = plain(str)
@@ -6596,6 +7118,26 @@ index 92b8f73..8db0c51 100644
 +		str = str:sub(1, #str - 1)
 +	end
 +	return str .. "..."
+ end
+ 
+-local function centred(str, cx, y, color, fw)
+-	text(str, cx - (#str * fw) // 2, y, color)
++-- An image's own icon (isoboot_icon.c): "load" it, or "draw" it at x, y.
++local ICON = 96
++
++local function icon(what, v, scale, ...)
++	return loader.command("isoicon", what, v.iso, ICON * scale, ...) == 0
++end
++
++-- The next image whose icon wasn't looked for: that is done while the
++-- choice is on the screen, as reading them takes time.
++local function iconless(list)
++	for _, v in ipairs(list) do
++		if v.iso ~= nil and v.icon == nil then
++			return v
++		end
++	end
++	return nil
 +end
 +
 +-- A tile's width, and that of a name in it.
@@ -6611,13 +7153,15 @@ index 92b8f73..8db0c51 100644
  local function draw(list, sel, flags, geo)
 -	local s, fw, fh, w = geo.scale, geo.fw, geo.fh, geo.w
 -	local tw, th, gap = 180 * s, 160 * s, 24 * s
+-	local d = 96 * s
 +	local s, w = geo.scale, geo.w
 +	local small, big = geo.small, geo.big
 +	local tw, th, gap = TILE * s, 160 * s, 24 * s
- 	local d = 96 * s
++	local d = ICON * s
  	-- As many as fit, the chosen one among them.
  	local fit = max(1, (w - 40 * s + gap) // (tw + gap))
-@@ -127,21 +233,18 @@ local function draw(list, sel, flags, geo)
+ 	local first = 1
+@@ -127,21 +251,20 @@ local function draw(list, sel, flags, geo)
  	gfx.fb_fill_rgb(rgb(BG))
  	for i = first, last do
  		local x = x0 + (i - first) * (tw + gap)
@@ -6630,20 +7174,23 @@ index 92b8f73..8db0c51 100644
  			    x, y0, x + tw, y0 + th, 2)
  		end
 -		gfx.fb_putimage(image("nextbsd-startup-disk", s),
-+		gfx.fb_putimage(image(list[i].iso ~= nil and
-+		    "nextbsd-startup-image" or "nextbsd-startup-disk", s),
- 		    x + (tw - d) // 2, y0 + 10 * s,
- 		    x + (tw - d) // 2 + d, y0 + 10 * s + d, 2)
+-		    x + (tw - d) // 2, y0 + 10 * s,
+-		    x + (tw - d) // 2 + d, y0 + 10 * s + d, 2)
 -		if #name > room then
 -			name = name:sub(1, room - 1) .. "~"
--		end
++		local ix, iy = x + (tw - d) // 2, y0 + 10 * s
++		if not (list[i].icon and icon("draw", list[i], s, ix, iy)) then
++			gfx.fb_putimage(image(list[i].iso ~= nil and
++			    "nextbsd-startup-image" or "nextbsd-startup-disk", s),
++			    ix, iy, ix + d, iy + d, 2)
+ 		end
 -		centred(name, x + tw // 2, y0 + 10 * s + d + 10 * s, NAME, fw)
 +		centred(fitted(list[i].name, room(geo), small), x + tw // 2,
 +		    y0 + 10 * s + d + 14 * s, NAME, small)
  	end
  
  	local g = 36 * s
-@@ -152,41 +255,52 @@ local function draw(list, sel, flags, geo)
+@@ -152,41 +275,52 @@ local function draw(list, sel, flags, geo)
  
  	local oy = gy + g + 18 * s
  	local v, sg = "V Verbose", "S Single-user"
@@ -6718,7 +7265,7 @@ index 92b8f73..8db0c51 100644
  	if sel ~= 1 then
  		loader.setenv("vfs.root.mountfrom", v.be)
  		loader.setenv("currdev", v.be .. ":")
-@@ -264,40 +378,92 @@ end
+@@ -264,40 +398,96 @@ end
  -- Show the Startup Manager.  With secs, it counts down and starts the
  -- usual version at zero unless a key is pressed first.  Returns only when
  -- Esc asks for the prompt (or there is nothing to choose); a choice boots.
@@ -6794,7 +7341,11 @@ index 92b8f73..8db0c51 100644
  		end
  		local k = key()
 -		if k == nil then
-+		if k == nil and more ~= nil then
++		local new = k == nil and iconless(list) or nil
++		if new ~= nil then
++			new.icon = icon("load", new, geo.scale)
++			dirty = new.icon
++		elseif k == nil and more ~= nil then
 +			local n, cur = #list, list[sel]
 +
 +			if not more() then
@@ -6816,7 +7367,7 @@ index 92b8f73..8db0c51 100644
  			loader.delay(20000)
  			if left ~= nil then
  				ticks = ticks + 1
-@@ -305,7 +471,7 @@ function startup.run(secs)
+@@ -305,7 +495,7 @@ function startup.run(secs)
  					ticks = 0
  					left = left - 1
  					if left <= 0 then
@@ -6825,7 +7376,7 @@ index 92b8f73..8db0c51 100644
  						loader.perform("boot-video text")
  						return true
  					end
-@@ -313,9 +479,20 @@ function startup.run(secs)
+@@ -313,9 +503,20 @@ function startup.run(secs)
  				end
  			end
  		else
@@ -6846,7 +7397,7 @@ index 92b8f73..8db0c51 100644
  			end
  			if k == "left" then
  				sel = sel > 1 and sel - 1 or #list
-@@ -324,7 +501,7 @@ function startup.run(secs)
+@@ -324,7 +525,7 @@ function startup.run(secs)
  				sel = sel < #list and sel + 1 or 1
  				dirty = true
  			elseif k == "return" then
@@ -6855,7 +7406,7 @@ index 92b8f73..8db0c51 100644
  				-- The boot failed: back to the prompt with its message.
  				loader.perform("boot-video text")
  				return true
-@@ -342,4 +519,94 @@ function startup.run(secs)
+@@ -342,4 +543,94 @@ function startup.run(secs)
  	end
  end
  

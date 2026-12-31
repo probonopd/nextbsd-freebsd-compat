@@ -425,6 +425,15 @@ copyright notice is in those files. With `bootsplash_style="grey"` in
 text dark. That grey is `#BEBEBE` from this patch on, as in the kernel and
 LoginWindow.
 
+An image is shown with its own icon if it has one, named as on a Mac's disks:
+`/.VolumeIcon.icns`, or else `/.VolumeIcon.png`, in the top folder of its
+ISO 9660 file system. Of an `.icns` file those images are used that are PNGs
+(newer files have them for the larger sizes); not JPEG 2000 or the older
+bitmaps. A PNG can be of any kind but interlaced, up to 2048 by 2048 pixels;
+it is drawn at 96, or 192 with twice the pixels, and smaller ones aren't made
+larger. Icons are read after the choice is on the screen, so that they don't
+delay it. `.img` files without an ISO 9660 file system have none.
+
 The choice is kept in `/boot/isoboot.last` (`nextbsd_iso_last`), a file of
 512 bytes that whoever makes the disk has to put there, on UFS or FAT: the loader
 can write over a file, but not make one. Without it nothing is remembered.
