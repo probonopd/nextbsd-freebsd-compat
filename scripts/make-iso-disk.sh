@@ -17,10 +17,12 @@
 # images can be copied into that folder later; the loader then asks which to
 # start and remembers it.  A key pressed in its countdown shows them again.
 #
-# LOADER in the environment replaces the loader's archive (file or URL).
+# LOADER in the environment replaces the loader's archive (file or URL), and
+# SCRIPTS the folder these two scripts come from (the same).
 set -eu
 
 LOADER=${LOADER:-https://github.com/probonopd/nextbsd-freebsd-compat/releases/download/isoboot-test/nextbsd-loader-amd64.tar.gz}
+SCRIPTS=${SCRIPTS:-https://github.com/probonopd/nextbsd-freebsd-compat/releases/download/isoboot-test}
 RELEASE=https://api.github.com/repos/gershwin-desktop/gershwin-desktop/releases/tags/nextbsd-dev
 IMAGES=/Local/Library/Boot/Images
 # Not 64: there newfs_msdos -c 1 makes the FAT two entries too short.
@@ -281,7 +283,7 @@ finish() {
 	trap - EXIT
 	umount "/tmp/iso-disk.$ID/esp" 2>/dev/null || true
 	umount "/tmp/iso-disk.$ID/data" 2>/dev/null || true
-	rm -rf "/tmp/iso-disk.$ID/files"
+	rm -rf "/tmp/iso-disk.$ID/files" "/tmp/iso-disk.$ID/scripts"
 	rm -f "/tmp/iso-disk.$ID/loader.tgz" "/tmp/iso-disk.$ID/release"
 	# These fail, and nothing is lost, if one is still mounted.
 	rmdir "/tmp/iso-disk.$ID/esp" "/tmp/iso-disk.$ID/data" \
@@ -290,6 +292,40 @@ finish() {
 }
 trap finish EXIT
 trap 'exit 1' INT TERM HUP
+
+# These scripts themselves, in their newest version, go to this folder: on the
+# disk, and on the system this runs on if that has a /System/Library.
+SCRIPT_DIR=/System/Library/Scripts
+SCRIPT_NAMES="make-iso-disk.sh update-iso-disk.sh"
+
+# Get them into $TMP/scripts.  The loader is what matters: without them it
+# goes on.
+get_scripts() {
+	mkdir "$TMP/scripts"
+	for s in $SCRIPT_NAMES; do
+		get "$SCRIPTS/$s" "$TMP/scripts/$s" &&
+		    head -1 "$TMP/scripts/$s" | grep -qx '#!/bin/sh' &&
+		    sh -n "$TMP/scripts/$s" || {
+			say "can't get $s from $SCRIPTS: going on without it"
+			rm -f "$TMP/scripts/$s"
+		}
+	done
+}
+
+# put_scripts ROOT: replace them there.  By renaming: one may be running.
+put_scripts() {
+	for s in $SCRIPT_NAMES; do
+		[ -f "$TMP/scripts/$s" ] || continue
+		mkdir -p "$1$SCRIPT_DIR" 2>/dev/null &&
+		    cp "$TMP/scripts/$s" "$1$SCRIPT_DIR/$s.new" 2>/dev/null &&
+		    { chmod 755 "$1$SCRIPT_DIR/$s.new" 2>/dev/null || true; } &&
+		    cmp "$TMP/scripts/$s" "$1$SCRIPT_DIR/$s.new" &&
+		    mv -f "$1$SCRIPT_DIR/$s.new" "$1$SCRIPT_DIR/$s" || {
+			rm -f "$1$SCRIPT_DIR/$s.new" 2>/dev/null || true
+			say "can't write $1$SCRIPT_DIR/$s"
+		}
+	done
+}
 
 if [ -z "$IMAGE" ]; then
 	say "looking for the newest gershwin-on-nextbsd dev image"
@@ -333,6 +369,7 @@ geometry "$DISK"
 
 say "getting the loader"
 get "$LOADER" "$TMP/loader.tgz"
+get_scripts
 tar -C "$TMP/files" -xzf "$TMP/loader.tgz"
 # An older one stops at its prompt on a disk without a system.
 grep -q '^function iso.only' "$TMP/files/boot/lua/iso.lua" 2>/dev/null ||
@@ -381,6 +418,7 @@ beastie_disable="YES"
 boot_splash="YES"
 splash=""
 CONF
+put_scripts "$TO"
 attach "$ESP" "$ESP_TYPE" "$TMP/esp"
 mkdir -p "$MNT/EFI/BOOT"
 cp "$TO/boot/loader.efi" "$MNT/EFI/BOOT/BOOTX64.EFI"
@@ -397,6 +435,10 @@ sync
 release
 say "checking $DATA"
 check_data || die "$DATA has errors"
+if [ -d /System/Library ]; then
+	say "putting these scripts into $SCRIPT_DIR on this system"
+	put_scripts ""
+fi
 say "done. Start the computer from $DISK (UEFI): the image starts by itself."
 echo "    With more images in $IMAGES it asks which one, and"
 echo "    remembers it.  Press a key during its countdown to choose again."

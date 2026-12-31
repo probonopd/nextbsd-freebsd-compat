@@ -7,10 +7,12 @@
 #   update-iso-disk.sh           list the disks
 #   update-iso-disk.sh disk      update the loader on the disk
 #
-# LOADER in the environment replaces the loader's archive (file or URL).
+# LOADER in the environment replaces the loader's archive (file or URL), and
+# SCRIPTS the folder these two scripts come from (the same).
 set -eu
 
 LOADER=${LOADER:-https://github.com/probonopd/nextbsd-freebsd-compat/releases/download/isoboot-test/nextbsd-loader-amd64.tar.gz}
+SCRIPTS=${SCRIPTS:-https://github.com/probonopd/nextbsd-freebsd-compat/releases/download/isoboot-test}
 PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 export PATH
 
@@ -103,7 +105,7 @@ finish() {
 	# Only what this mounted; what the desktop did stays.
 	umount "/tmp/iso-disk.$ID/esp" 2>/dev/null || true
 	umount "/tmp/iso-disk.$ID/data" 2>/dev/null || true
-	rm -rf "/tmp/iso-disk.$ID/files"
+	rm -rf "/tmp/iso-disk.$ID/files" "/tmp/iso-disk.$ID/scripts"
 	rm -f "/tmp/iso-disk.$ID/loader.tgz"
 	# These fail, and nothing is lost, if one is still mounted.
 	rmdir "/tmp/iso-disk.$ID/esp" "/tmp/iso-disk.$ID/data" \
@@ -137,11 +139,50 @@ attach "$ESP" "$ESP_TYPE" "$TMP/esp" -r
 [ -f "$MNT/EFI/BOOT/BOOTX64.EFI" ] || die "$OTHER"
 umount "$TMP/esp" 2>/dev/null || true
 
+# These scripts themselves, in their newest version, go to this folder: on the
+# disk, and on the system this runs on if that has a /System/Library.
+SCRIPT_DIR=/System/Library/Scripts
+SCRIPT_NAMES="make-iso-disk.sh update-iso-disk.sh"
+
+# Get them into $TMP/scripts.  The loader is what matters: without them it
+# goes on.
+get_scripts() {
+	mkdir "$TMP/scripts"
+	for s in $SCRIPT_NAMES; do
+		get "$SCRIPTS/$s" "$TMP/scripts/$s" &&
+		    head -1 "$TMP/scripts/$s" | grep -qx '#!/bin/sh' &&
+		    sh -n "$TMP/scripts/$s" || {
+			say "can't get $s from $SCRIPTS: going on without it"
+			rm -f "$TMP/scripts/$s"
+		}
+	done
+}
+
+# put_scripts ROOT: replace them there.  By renaming: one may be running.
+put_scripts() {
+	for s in $SCRIPT_NAMES; do
+		[ -f "$TMP/scripts/$s" ] || continue
+		mkdir -p "$1$SCRIPT_DIR" 2>/dev/null &&
+		    cp "$TMP/scripts/$s" "$1$SCRIPT_DIR/$s.new" 2>/dev/null &&
+		    { chmod 755 "$1$SCRIPT_DIR/$s.new" 2>/dev/null || true; } &&
+		    cmp "$TMP/scripts/$s" "$1$SCRIPT_DIR/$s.new" &&
+		    mv -f "$1$SCRIPT_DIR/$s.new" "$1$SCRIPT_DIR/$s" || {
+			rm -f "$1$SCRIPT_DIR/$s.new" 2>/dev/null || true
+			say "can't write $1$SCRIPT_DIR/$s"
+		}
+	done
+}
+
+get() {
+	case $1 in
+	http://*|https://*) download "$1" "$2" ;;
+	*) cp "$1" "$2" ;;
+	esac
+}
+
 say "getting the loader"
-case $LOADER in
-http://*|https://*) download "$LOADER" "$TMP/loader.tgz" ;;
-*) cp "$LOADER" "$TMP/loader.tgz" ;;
-esac
+get "$LOADER" "$TMP/loader.tgz"
+get_scripts
 tar -C "$TMP/files" -xzf "$TMP/loader.tgz"
 grep -q '^function iso.only' "$TMP/files/boot/lua/iso.lua" 2>/dev/null &&
     [ -s "$TMP/files/boot/loader.efi" ] ||
@@ -175,6 +216,9 @@ sync
 	cmp "$TMP/files/$f" "$TO/$f" || die "$f was not written properly"
 done || exit 1
 
+say "putting these scripts into $SCRIPT_DIR on $DATA"
+put_scripts "$TO"
+
 say "updating the boot program on $ESP"
 attach "$ESP" "$ESP_TYPE" "$TMP/esp" -w
 # The old one stays until the new one is there.
@@ -183,4 +227,8 @@ sync
 cmp "$TMP/files/boot/loader.efi" "$MNT/EFI/BOOT/BOOTX64.NEW"
 mv -f "$MNT/EFI/BOOT/BOOTX64.NEW" "$MNT/EFI/BOOT/BOOTX64.EFI"
 sync
+if [ -d /System/Library ]; then
+	say "putting these scripts into $SCRIPT_DIR on this system"
+	put_scripts ""
+fi
 say "done. The images on $DISK and the choice among them are as before."

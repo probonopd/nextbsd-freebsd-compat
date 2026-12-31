@@ -483,6 +483,10 @@ updated on NextBSD.
 sudo sh update-iso-disk.sh sdb
 ```
 
+Both scripts also put the newest version of themselves into
+`/System/Library/Scripts`, on that disk and, if it has a `/System/Library`, on
+the system they run on.
+
 How it works: `loader.efi` publishes an EFI block device that reads the
 file's sectors, and starts the image's own `\EFI\BOOT\BOOT<arch>.EFI` from
 it with `LoadImage`, so Secure Boot checks it as on a real disc. That ends
