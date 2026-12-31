@@ -312,8 +312,10 @@ get_scripts() {
 	done
 }
 
-# put_scripts ROOT: replace them there.  By renaming: one may be running.
+# put_scripts ROOT [NAME]: replace them there.  By renaming: one may be running.
 put_scripts() {
+	ls "$TMP/scripts/"*.sh >/dev/null 2>&1 || return 0
+	say "putting these scripts into $SCRIPT_DIR on ${2:-this system}"
 	for s in $SCRIPT_NAMES; do
 		[ -f "$TMP/scripts/$s" ] || continue
 		mkdir -p "$1$SCRIPT_DIR" 2>/dev/null &&
@@ -418,7 +420,7 @@ beastie_disable="YES"
 boot_splash="YES"
 splash=""
 CONF
-put_scripts "$TO"
+put_scripts "$TO" "$DATA"
 attach "$ESP" "$ESP_TYPE" "$TMP/esp"
 mkdir -p "$MNT/EFI/BOOT"
 cp "$TO/boot/loader.efi" "$MNT/EFI/BOOT/BOOTX64.EFI"
@@ -435,10 +437,7 @@ sync
 release
 say "checking $DATA"
 check_data || die "$DATA has errors"
-if [ -d /System/Library ]; then
-	say "putting these scripts into $SCRIPT_DIR on this system"
-	put_scripts ""
-fi
+[ ! -d /System/Library ] || put_scripts ""
 say "done. Start the computer from $DISK (UEFI): the image starts by itself."
 echo "    With more images in $IMAGES it asks which one, and"
 echo "    remembers it.  Press a key during its countdown to choose again."

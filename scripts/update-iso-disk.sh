@@ -158,8 +158,10 @@ get_scripts() {
 	done
 }
 
-# put_scripts ROOT: replace them there.  By renaming: one may be running.
+# put_scripts ROOT [NAME]: replace them there.  By renaming: one may be running.
 put_scripts() {
+	ls "$TMP/scripts/"*.sh >/dev/null 2>&1 || return 0
+	say "putting these scripts into $SCRIPT_DIR on ${2:-this system}"
 	for s in $SCRIPT_NAMES; do
 		[ -f "$TMP/scripts/$s" ] || continue
 		mkdir -p "$1$SCRIPT_DIR" 2>/dev/null &&
@@ -216,8 +218,7 @@ sync
 	cmp "$TMP/files/$f" "$TO/$f" || die "$f was not written properly"
 done || exit 1
 
-say "putting these scripts into $SCRIPT_DIR on $DATA"
-put_scripts "$TO"
+put_scripts "$TO" "$DATA"
 
 say "updating the boot program on $ESP"
 attach "$ESP" "$ESP_TYPE" "$TMP/esp" -w
@@ -227,8 +228,5 @@ sync
 cmp "$TMP/files/boot/loader.efi" "$MNT/EFI/BOOT/BOOTX64.NEW"
 mv -f "$MNT/EFI/BOOT/BOOTX64.NEW" "$MNT/EFI/BOOT/BOOTX64.EFI"
 sync
-if [ -d /System/Library ]; then
-	say "putting these scripts into $SCRIPT_DIR on this system"
-	put_scripts ""
-fi
+[ ! -d /System/Library ] || put_scripts ""
 say "done. The images on $DISK and the choice among them are as before."
