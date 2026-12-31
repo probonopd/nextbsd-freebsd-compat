@@ -36,6 +36,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
 ---
  stand/common/gfx_fb.c              |   1 +
+ stand/efi/libefi/efi_console.c     |  35 +-
  stand/efi/loader/Makefile          |  88 ++++
  stand/efi/loader/conf.c            |   1 +
  stand/efi/loader/isoboot.c         | 420 ++++++++++++++++
@@ -49,6 +50,7 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/efi/loader/isoboot_openbsd.c | 227 +++++++++
  stand/efi/loader/isoboot_openbsd.h |  59 +++
  stand/efi/loader/isoboot_xz.h      |  68 +++
+ stand/efi/loader/main.c            |   8 +-
  stand/images/Makefile              |   3 +-
  stand/libsa/Makefile               |   2 +-
  stand/libsa/dosfs.c                |  94 +++-
@@ -59,8 +61,8 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/lua/cli.lua                  |  49 +-
  stand/lua/iso.lua                  | 222 +++++++++
  stand/lua/loader.lua               |  23 +-
- stand/lua/startup.lua              | 125 ++++-
- 25 files changed, 5375 insertions(+), 17 deletions(-)
+ stand/lua/startup.lua              | 171 ++++++-
+ 27 files changed, 5457 insertions(+), 24 deletions(-)
 
 diff --git a/stand/common/gfx_fb.c b/stand/common/gfx_fb.c
 index d2d0e7e..486f2ca 100644
@@ -74,6 +76,79 @@ index d2d0e7e..486f2ca 100644
  	free(buf);
  	return (width);
  }
+diff --git a/stand/efi/libefi/efi_console.c b/stand/efi/libefi/efi_console.c
+index e122eae..3db06ae 100644
+--- a/stand/efi/libefi/efi_console.c
++++ b/stand/efi/libefi/efi_console.c
+@@ -1429,6 +1429,22 @@ efi_boot_video_serial(void)
+ 	return (boot_v_display == GRAPHICS_MODE && bv_serial_in != NULL);
+ }
+ 
++/*
++ * Ask the firmware to report a modifier alone, so that Option (Alt) can be
++ * a key of the Startup Manager; and not to, for whatever reads keys next.
++ */
++static void
++bv_expose_modifiers(bool on)
++{
++	EFI_KEY_TOGGLE_STATE toggles = EFI_TOGGLE_STATE_VALID;
++
++	if (coninex == NULL || !boot_services_active)
++		return;
++	if (on)
++		toggles |= EFI_KEY_STATE_EXPOSED;
++	(void)coninex->SetState(coninex, &toggles);
++}
++
+ COMMAND_SET(boot_video, "boot-video",
+     "boot-video mode: status, is-graphics, text, keyboard", command_boot_video);
+ 
+@@ -1443,12 +1459,14 @@ command_boot_video(int argc, char *argv[])
+ 	if (strcmp(argv[1], "is-graphics") == 0)
+ 		return (boot_v_display == GRAPHICS_MODE ? CMD_OK : CMD_ERROR);
+ 	if (strcmp(argv[1], "text") == 0) {
++		bv_expose_modifiers(false);
+ 		efi_boot_video_text();
+ 		return (CMD_OK);
+ 	}
+ 	/* The Startup Manager reads keys while the screen stays graphics. */
+ 	if (strcmp(argv[1], "keyboard") == 0) {
+ 		bv_keyboard = true;
++		bv_expose_modifiers(true);
+ 		return (CMD_OK);
+ 	}
+ 	snprintf(command_errbuf, sizeof(command_errbuf),
+@@ -1570,8 +1588,14 @@ efi_readkey_ex(void)
+ 		 * The shift state and/or toggle state may not be valid,
+ 		 * but we still can have ScanCode or UnicodeChar.
+ 		 */
+-		if (kp->ScanCode == 0 && kp->UnicodeChar == 0)
+-			return (false);
++		if (kp->ScanCode == 0 && kp->UnicodeChar == 0) {
++			/* Option alone is as good as Space (above). */
++			if (!bv_keyboard || (kss & EFI_SHIFT_STATE_VALID) == 0 ||
++			    (kss & (EFI_LEFT_ALT_PRESSED |
++			    EFI_RIGHT_ALT_PRESSED)) == 0)
++				return (false);
++			kp->UnicodeChar = ' ';
++		}
+ 		keybuf_inschar(kp);
+ 		return (true);
+ 	}
+@@ -1637,6 +1661,13 @@ efi_cons_poll(void)
+ 		return (key_pending);
+ 	}
+ 
++	/*
++	 * A modifier alone signals the event too but is not a character, and
++	 * getchar() would wait for one: see what it is.
++	 */
++	if (bv_keyboard && coninex != NULL)
++		return (efi_readkey_ex());
++
+ 	/*
+ 	 * Some EFI implementation (u-boot for example) do not support
+ 	 * WaitForKey().
 diff --git a/stand/efi/loader/Makefile b/stand/efi/loader/Makefile
 index 567c6a6..e52a5e8 100644
 --- a/stand/efi/loader/Makefile
@@ -4496,6 +4571,46 @@ index 0000000..fea7915
 +#define	get_le32(p)		le32dec(p)
 +
 +#endif /* _ISOBOOT_XZ_H_ */
+diff --git a/stand/efi/loader/main.c b/stand/efi/loader/main.c
+index 550d12d..743326c 100644
+--- a/stand/efi/loader/main.c
++++ b/stand/efi/loader/main.c
+@@ -752,6 +752,7 @@ boot_video_args(int argc, CHAR16 *argv[])
+ #define	BOOT_HOTKEY_STEP_MS	10
+ static int boot_hotkey_howto;
+ static bool boot_hotkey_esc;
++static bool boot_hotkey_choose;
+ 
+ static void
+ boot_hotkey_key(const EFI_INPUT_KEY *key)
+@@ -765,6 +766,9 @@ boot_hotkey_key(const EFI_INPUT_KEY *key)
+ 	case 's': case 'S':
+ 		boot_hotkey_howto |= RB_SINGLE;
+ 		break;
++	case ' ':
++		boot_hotkey_choose = true;
++		break;
+ 	}
+ }
+ 
+@@ -775,7 +779,8 @@ boot_hotkey_key(const EFI_INPUT_KEY *key)
+  * protocol, with EFI_KEY_STATE_EXPOSED asking the firmware for partial
+  * keystrokes too (a modifier with no key).  Firmware without the
+  * protocol, or that ignores the toggle, never reports Option; there the
+- * Startup Manager is reached from the prompt, boot -r.  The loader tells
++ * Startup Manager is reached with Space, which does the same, or from the
++ * prompt, boot -r.  The loader tells
+  * Lua through nextbsd_startup_manager=option.
+  */
+ static EFI_GUID boot_hotkey_ex_guid = EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL_GUID;
+@@ -813,6 +818,7 @@ boot_hotkeys_read(void)
+ 			    EFI_SUCCESS)
+ 				boot_hotkey_key(&key);
+ 		}
++		option = option || boot_hotkey_choose;
+ 		if (boot_hotkey_howto != 0 || boot_hotkey_esc || option)
+ 			break;
+ 		BS->Stall(BOOT_HOTKEY_STEP_MS * 1000);
 diff --git a/stand/images/Makefile b/stand/images/Makefile
 index 50b2cd7..1814a32 100644
 --- a/stand/images/Makefile
@@ -5548,7 +5663,7 @@ index 0000000..d0a6618
 +
 +return iso
 diff --git a/stand/lua/loader.lua b/stand/lua/loader.lua
-index 2880c09..ea93542 100644
+index 2880c09..1580542 100644
 --- a/stand/lua/loader.lua
 +++ b/stand/lua/loader.lua
 @@ -127,7 +127,23 @@ local function nbStartupDelay()
@@ -5561,7 +5676,7 @@ index 2880c09..ea93542 100644
 +local nbImages = false
 +if core.isUEFIBoot() then
 +	local ok, ran = pcall(function()
-+		return require("startup").images()
++		return require("startup").images(nbStartupDelay())
 +	end)
 +	if not ok then
 +		print("Startup Manager: " .. tostring(ran))
@@ -5589,7 +5704,7 @@ index 2880c09..ea93542 100644
  else
  	-- Load kernel/modules before we go
 diff --git a/stand/lua/startup.lua b/stand/lua/startup.lua
-index 92b8f73..0a562a9 100644
+index 92b8f73..18b94a1 100644
 --- a/stand/lua/startup.lua
 +++ b/stand/lua/startup.lua
 @@ -16,6 +16,10 @@
@@ -5651,7 +5766,7 @@ index 92b8f73..0a562a9 100644
 +		geo.count_y = oy
 +		centred("Left and right choose.  Return starts it, now and " ..
 +		    "from then on.", w // 2, hy, HINT, fw)
-+		centred("Hold Option or Space at the start to choose again.",
++		centred("Any key at the next start lets you choose again.",
 +		    w // 2, hy + fh + 4 * s, HINT, fw)
 +		centred("Esc opens the loader prompt.", w // 2,
 +		    hy + 2 * (fh + 4 * s), HINT, fw)
@@ -5662,7 +5777,7 @@ index 92b8f73..0a562a9 100644
  	centred("Left and right choose.  Return starts it this once.",
  	    w // 2, hy, HINT, fw)
  	centred("V and S add options.  Esc opens the loader prompt.",
-@@ -168,8 +201,9 @@ local function draw(list, sel, flags, geo)
+@@ -168,9 +201,15 @@ local function draw(list, sel, flags, geo)
  	    HINT, fw)
  end
  
@@ -5672,9 +5787,15 @@ index 92b8f73..0a562a9 100644
 +-- has an image's whole name, which its tile often has no room for.
 +local function count(geo, name, secs, image)
  	local r, g, b = rgb(BG)
++	local room = geo.w // geo.fw - 2 - (secs ~= nil and 52 or 0)
++
++	if #name > room then
++		name = name:sub(1, room - 1) .. "~"
++	end
  
  	gfx.fb_fill_rgb(r, g, b, 0, geo.count_y, geo.w, geo.count_y + geo.fh)
-@@ -178,6 +212,8 @@ local function count(geo, name, secs)
+ 	if secs ~= nil then
+@@ -178,15 +217,27 @@ local function count(geo, name, secs)
  		    (secs == 1 and " second" or " seconds") ..
  		    ".  Press any key to choose.", geo.w // 2, geo.count_y,
  		    NAME, geo.fw)
@@ -5683,7 +5804,10 @@ index 92b8f73..0a562a9 100644
  	end
  end
  
-@@ -187,6 +223,14 @@ local function start(list, sel, flags)
+ -- Start a version once: point the loader at it (as bootenv does) and
+ -- boot, with -v or -s when chosen.
+-local function start(list, sel, flags)
++local function start(list, sel, flags, chosen)
  	local v = list[sel]
  	local args = ""
  
@@ -5691,35 +5815,47 @@ index 92b8f73..0a562a9 100644
 +		-- Reading it shows its progress, and it has its own menus.
 +		loader.perform("boot-video text")
 +		require("screen").clear()
-+		require("iso").remember(v.iso)
++		if chosen then
++			require("iso").remember(v.iso)
++		end
 +		require("iso").start(v.iso)
 +		return
 +	end
  	if sel ~= 1 then
  		loader.setenv("vfs.root.mountfrom", v.be)
  		loader.setenv("currdev", v.be .. ":")
-@@ -269,6 +313,9 @@ function startup.run(secs)
+@@ -264,11 +315,18 @@ end
+ -- Show the Startup Manager.  With secs, it counts down and starts the
+ -- usual version at zero unless a key is pressed first.  Returns only when
+ -- Esc asks for the prompt (or there is nothing to choose); a choice boots.
+-function startup.run(secs)
++-- With usual, it is an image that starts at zero, on a disk without a system.
++function startup.run(secs, usual)
+ 	if not startup.available() then
  		return false
  	end
  	local list = versions()
-+	if secs == nil then
++	if usual ~= nil then
++		-- The others are looked for when somebody wants to choose.
++		list = { usual }
++	elseif secs == nil then
 +		addImages(list)
 +	end
  	if #list == 0 then
  		return false
  	end
-@@ -286,6 +333,10 @@ function startup.run(secs)
+@@ -286,6 +344,10 @@ function startup.run(secs)
  		DARK = r + g + b < 3 * 0x40
  	end
  	local sel, flags = 1, { v = false, s = false }
-+	if secs == nil and list[1].iso ~= nil then
++	if list[1].iso ~= nil then
 +		geo.only = true
-+		sel = require("iso").last(list) or 1
++		sel = usual ~= nil and 1 or require("iso").last(list) or 1
 +	end
  	local dirty = true
  	local left = secs
  	local ticks = 0
-@@ -293,7 +344,7 @@ function startup.run(secs)
+@@ -293,7 +355,7 @@ function startup.run(secs)
  	while true do
  		if dirty then
  			draw(list, sel, flags, geo)
@@ -5728,7 +5864,42 @@ index 92b8f73..0a562a9 100644
  			dirty = false
  		end
  		local k = key()
-@@ -342,4 +393,66 @@ function startup.run(secs)
+@@ -305,7 +367,7 @@ function startup.run(secs)
+ 					ticks = 0
+ 					left = left - 1
+ 					if left <= 0 then
+-						start(list, sel, flags)
++						start(list, sel, flags, false)
+ 						loader.perform("boot-video text")
+ 						return true
+ 					end
+@@ -316,6 +378,16 @@ function startup.run(secs)
+ 			if left ~= nil then
+ 				left = nil
+ 				dirty = true
++				if usual ~= nil and k ~= "return" and
++				    k ~= "esc" then
++					list = {}
++					addImages(list)
++					for i, v in ipairs(list) do
++						if v.iso == usual.iso then
++							sel = i
++						end
++					end
++				end
+ 			end
+ 			if k == "left" then
+ 				sel = sel > 1 and sel - 1 or #list
+@@ -324,7 +396,7 @@ function startup.run(secs)
+ 				sel = sel < #list and sel + 1 or 1
+ 				dirty = true
+ 			elseif k == "return" then
+-				start(list, sel, flags)
++				start(list, sel, flags, true)
+ 				-- The boot failed: back to the prompt with its message.
+ 				loader.perform("boot-video text")
+ 				return true
+@@ -342,4 +414,83 @@ function startup.run(secs)
  	end
  end
  
@@ -5755,10 +5926,11 @@ index 92b8f73..0a562a9 100644
 +end
 +
 +-- A disk with images and no system: start the only image there is, or the
-+-- one chosen last.  Show them all if there are several and none was chosen,
-+-- or it is gone, or a key is held.  Returns false if this isn't such a disk,
-+-- true for the loader prompt.
-+function startup.images()
++-- one chosen last, after secs seconds in which any key shows them all.  Show
++-- them at once if there are several and none was chosen, or it is gone, or a
++-- key is held.  Returns false if this isn't such a disk, true for the loader
++-- prompt.
++function startup.images(secs)
 +	local iso = require("iso")
 +
 +	if not iso.only() then
@@ -5774,8 +5946,24 @@ index 92b8f73..0a562a9 100644
 +		return true
 +	end
 +	local v = nil
-+	if k == nil then
++	-- Return may be left from choosing this disk in the firmware's menu.
++	if k == nil or k == "return" then
 +		v = iso.usual()
++	end
++	if v ~= nil and secs > 0 then
++		if startup.available() then
++			startup.run(secs, v)
++			return true
++		end
++		print("Starting " .. v.name .. " in " .. secs ..
++		    " seconds.  Press any key to choose.")
++		for _ = 1, secs * 50 do
++			if key() ~= nil then
++				v = nil
++				break
++			end
++			loader.delay(20000)
++		end
 +	end
 +	if v ~= nil then
 +		loader.perform("boot-video text")

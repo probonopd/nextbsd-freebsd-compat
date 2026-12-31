@@ -15,7 +15,7 @@
 # the image in /Local/Library/Boot/Images: UFS on NextBSD; FAT32 on Linux,
 # which can't write UFS.  A file on FAT32 has to be smaller than 4 GB.  More
 # images can be copied into that folder later; the loader then asks which to
-# start and remembers it, until a key is held at the start.
+# start and remembers it.  A key pressed in its countdown shows them again.
 #
 # LOADER in the environment replaces the loader's archive (file or URL).
 set -eu
@@ -399,4 +399,4 @@ say "checking $DATA"
 check_data || die "$DATA has errors"
 say "done. Start the computer from $DISK (UEFI): the image starts by itself."
 echo "    With more images in $IMAGES it asks which one, and"
-echo "    remembers it.  Hold Option (Alt) or Space at the start to choose again."
+echo "    remembers it.  Press a key during its countdown to choose again."

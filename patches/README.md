@@ -399,11 +399,18 @@ new and BSD-2-Clause; none of it is Ventoy's (GPL).
 
 A disk with images and no system of its own starts one of them by itself:
 
-- the only image on it, or the one chosen last;
+- the only image on it, or the one chosen last, after a countdown of 3
+  seconds. Return starts it at once, almost any other key (Option and Space
+  too) shows all images, and Esc opens the loader prompt.
+  `nextbsd_startup_delay` in `/boot/loader.conf` changes the time; with
+  `"0"` there is no countdown;
 - if there are several and none was chosen yet, or the chosen one is gone,
-  the Startup Manager asks;
-- holding a key at the start always opens the Startup Manager (Option, Space
-  or almost any other), and Esc the loader prompt.
+  the Startup Manager asks.
+
+A key pressed earlier, while the firmware starts, does the same if the
+firmware keeps it for the loader; not all do, and none before it has started
+the keyboard. On a disk with a system, Space at that moment opens the Startup
+Manager as Option does.
 
 The choice is kept in `/boot/isoboot.last` (`nextbsd_iso_last`), a file of
 512 bytes that whoever makes the disk has to put there, on UFS or FAT: the loader
