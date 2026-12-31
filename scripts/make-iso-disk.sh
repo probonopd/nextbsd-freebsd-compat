@@ -207,13 +207,16 @@ gpart destroy -F "$DISK" >/dev/null 2>&1 || true
 gpart create -s gpt "$DISK"
 gpart add -t efi -a 1m -s "${ESP_MB}m" "$DISK"
 gpart add -t freebsd-ufs -a 1m "$DISK"
+say "clearing what was in the new partitions"
 # What was there before may be found, and mounted, in the new partitions.
 sleep 2
 release
 for p in 1 2; do
 	dd if=/dev/zero of="/dev/${DISK}p$p" bs=1m count=1 2>/dev/null
 done
+say "formatting ${DISK}p1 (EFI)"
 newfs_msdos -F 32 -c 1 -L EFISYS "/dev/${DISK}p1" >/dev/null
+say "formatting ${DISK}p2 (UFS); a large or slow disk takes a while"
 newfs -U -L ISOS "/dev/${DISK}p2" >/dev/null
 
 say "installing the loader"
@@ -238,11 +241,13 @@ cmp "$UFS/boot/loader.efi" "$MNT/EFI/BOOT/BOOTX64.EFI"
 say "copying the image (this takes a while)"
 mkdir -p "$UFS$IMAGES"
 get "$IMAGE" "$UFS$IMAGES/$NAME"
+say "writing the rest to the disk; don't unplug it yet"
 sync
 [ "$(stat -f %z "$UFS$IMAGES/$NAME")" = "$SIZE" ] ||
     die "the image on the disk is incomplete"
 
 release
+say "checking the UFS partition"
 fsck_ffs -n "/dev/${DISK}p2" >/dev/null || die "the UFS partition has errors"
 say "done. Start the computer from $DISK (UEFI): the image starts by itself."
 echo "    With more images in $IMAGES it asks which one, and"
