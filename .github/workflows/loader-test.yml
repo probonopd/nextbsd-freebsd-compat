@@ -82,6 +82,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: out
@@ -92,9 +93,12 @@ jobs:
           name: Loader for testing (isoboot)
           body: |
             The boot loader with `isoboot`, for testing only.
+            `make-iso-disk.sh` makes a disk that starts .iso files with it (NextBSD, Linux). It erases the disk.
             Build log: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
             Commit: ${{ github.sha }}
           prerelease: true
           target_commitish: ${{ github.sha }}
           fail_on_unmatched_files: true
-          files: out/*.tar.gz
+          files: |
+            out/*.tar.gz
+            scripts/make-iso-disk.sh
