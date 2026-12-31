@@ -4,7 +4,7 @@
 Draw what the Startup Manager shows in the place of words: small symbols, in
 stand/images as nextbsd-hint-*.png, and the ring of its countdown, as
 stand/lua/ring.lua.  They are shapes only (white, with alpha); the loader
-paints them in its own colour.  The letters are from X.Org's Helvetica
+paints them in its own colour.  The letters are from X.Org's bitmap fonts
 (font-adobe-75dpi).  Needs Pillow.
 """
 import gzip, io, math, os, sys, tempfile

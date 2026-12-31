@@ -414,6 +414,14 @@ firmware keeps it for the loader; not all do, and none before it has started
 the keyboard. On a disk with a system, Space at that moment opens the Startup
 Manager as Option does.
 
+Each other disk is searched once, while the Startup Manager is on the screen.
+A key that is pressed meanwhile stops the search before its next read from the
+disk (`isopoll`), and it goes on from there after the key. Once a second it
+looks whether a disk was plugged in or out (`isodisks`, which reads nothing
+from a disk): only a new one is searched, and the images of one that is gone
+go too. Whether the firmware notices a disk while the loader runs is up to the
+firmware.
+
 The Startup Manager has no words but the names, and no colours but in an
 image's own icon. Left and right choose, Return starts, and Esc opens the
 loader prompt. The countdown is a ring around the button that empties, with a
@@ -421,9 +429,9 @@ keyboard at the bottom of the screen: any key stops it. There, too, are V with
 lines of text (verbose) and S with a person (single-user), filled when on, and
 a magnifier while other disks are searched. `scripts/startup-symbols.py`
 draws them. A name too long for its tile is shown whole below the button. Its
-text is in X.Org's Helvetica (`font-adobe-100dpi`),
+text is in one of X.Org's bitmap fonts (`font-adobe-100dpi`),
 14 and 18 points, or 24 on a screen with twice the pixels.
-`scripts/helvetica-lua.py` makes `stand/lua/helvetica*.lua` from it; its
+`scripts/bitmapfont-lua.py` makes `stand/lua/bitmapfont*.lua` from it; its
 copyright notice is in those files. With `bootsplash_style="grey"` in
 `/boot/loader.conf` the background is the grey of the boot splash and the
 text dark. That grey is `#BEBEBE` from this patch on, as in the kernel and
