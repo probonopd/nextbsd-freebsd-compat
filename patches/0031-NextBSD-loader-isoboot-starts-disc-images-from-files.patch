@@ -34,6 +34,9 @@ one of X.Org's bitmap fonts, and dark on the grey boot splash, whose colour now 
 Other disks are searched once, without keeping a key waiting, and again only
 when they are plugged in.
 
+A disk where a read takes seconds is reset if it is on USB, as a restart can
+leave one like that, and given up if that doesn't help.
+
 An image starts behind the boot splash, without this loader's text, which is
 only shown if it doesn't start.
 
@@ -56,12 +59,12 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/common/bcache.c              |   9 +-
  stand/common/gfx_fb.c              |   3 +-
  stand/common/nbsd_boot_video.h     |   2 +-
- stand/efi/include/efilib.h         |   3 +
+ stand/efi/include/efilib.h         |   4 +
  stand/efi/libefi/efi_console.c     |  51 +-
- stand/efi/libefi/efipart.c         | 121 ++++-
+ stand/efi/libefi/efipart.c         | 127 ++++-
  stand/efi/loader/Makefile          |  90 ++++
  stand/efi/loader/conf.c            |   1 +
- stand/efi/loader/isoboot.c         | 502 +++++++++++++++++++
+ stand/efi/loader/isoboot.c         | 632 ++++++++++++++++++++++++
  stand/efi/loader/isoboot.h         |  67 +++
  stand/efi/loader/isoboot_bsd.c     | 471 ++++++++++++++++++
  stand/efi/loader/isoboot_disc.c    | 746 ++++++++++++++++++++++++++++
@@ -75,6 +78,7 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/efi/loader/isoboot_xz.h      |  68 +++
  stand/efi/loader/main.c            |   8 +-
  stand/images/Makefile              |  10 +-
+ stand/liblua/gfx_utils.c           |  56 ++-
  stand/libsa/Makefile               |   2 +-
  stand/libsa/dosfs.c                |  94 +++-
  stand/libsa/exfat.c                | 499 +++++++++++++++++++
@@ -84,11 +88,11 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/lua/bitmapfont10.lua         | 214 +++++++++
  stand/lua/bitmapfont18.lua         | 214 +++++++++
  stand/lua/cli.lua                  |  49 +-
- stand/lua/iso.lua                  | 380 +++++++++++++++
+ stand/lua/iso.lua                  | 398 +++++++++++++++
  stand/lua/loader.lua               |  25 +-
  stand/lua/ring.lua                 |  52 ++
- stand/lua/startup.lua              | 529 +++++++++++++++++---
- 35 files changed, 7155 insertions(+), 90 deletions(-)
+ stand/lua/startup.lua              | 548 ++++++++++++++++++---
+ 36 files changed, 7380 insertions(+), 95 deletions(-)
 
 diff --git a/stand/common/bcache.c b/stand/common/bcache.c
 index f4805cb..7b99d57 100644
@@ -145,7 +149,7 @@ index 0aef4a0..3f36405 100644
   *
   *   out = (src * a + dst * (255 - a) + 127) / 255     per 8-bit channel.
 diff --git a/stand/efi/include/efilib.h b/stand/efi/include/efilib.h
-index e192043..0bb178c 100644
+index e192043..141289c 100644
 --- a/stand/efi/include/efilib.h
 +++ b/stand/efi/include/efilib.h
 @@ -60,6 +60,7 @@ typedef struct pdinfo
@@ -156,12 +160,13 @@ index e192043..0bb178c 100644
  } pdinfo_t;
  
  pdinfo_list_t *efiblk_get_pdinfo_list(struct devsw *dev);
-@@ -154,5 +155,7 @@ bool efi_guid_to_name(EFI_GUID *, char **);
+@@ -154,5 +155,8 @@ bool efi_guid_to_name(EFI_GUID *, char **);
  
  /* efipart.c */
  int	efipart_inithandles(void);
 +bool	efipart_rescan(void);
 +extern bool (*efipart_stop)(void);
++extern void (*efipart_done)(bool);
  
  #endif	/* _LOADER_EFILIB_H */
 diff --git a/stand/efi/libefi/efi_console.c b/stand/efi/libefi/efi_console.c
@@ -258,7 +263,7 @@ index e122eae..05b1262 100644
  	 * Some EFI implementation (u-boot for example) do not support
  	 * WaitForKey().
 diff --git a/stand/efi/libefi/efipart.c b/stand/efi/libefi/efipart.c
-index 3df6034..343dcae 100644
+index 3df6034..2028266 100644
 --- a/stand/efi/libefi/efipart.c
 +++ b/stand/efi/libefi/efipart.c
 @@ -142,7 +142,7 @@ efiblk_get_pdinfo(struct devdesc *dev)
@@ -409,7 +414,7 @@ index 3df6034..343dcae 100644
  static int
  efipart_print_common(struct devsw *dev, pdinfo_list_t *pdlist, int verbose)
  {
-@@ -1001,6 +1108,12 @@ efipart_ioctl(struct open_file *f, u_long cmd, void *data)
+@@ -1001,6 +1108,14 @@ efipart_ioctl(struct open_file *f, u_long cmd, void *data)
   * to be within the media size and returns an error if such is not
   * the case.
   */
@@ -418,11 +423,13 @@ index 3df6034..343dcae 100644
 + * waits, so that the read fails with EINTR (isoboot.c).
 + */
 +bool (*efipart_stop)(void);
++/* Told after each read whether it worked. */
++void (*efipart_done)(bool);
 +
  static int
  efipart_readwrite(EFI_BLOCK_IO *blkio, int rw, daddr_t blk, daddr_t nblks,
      char *buf)
-@@ -1018,6 +1131,8 @@ efipart_readwrite(EFI_BLOCK_IO *blkio, int rw, daddr_t blk, daddr_t nblks,
+@@ -1018,8 +1133,12 @@ efipart_readwrite(EFI_BLOCK_IO *blkio, int rw, daddr_t blk, daddr_t nblks,
  
  	switch (rw & F_MASK) {
  	case F_READ:
@@ -430,7 +437,20 @@ index 3df6034..343dcae 100644
 +			return (EINTR);
  		status = blkio->ReadBlocks(blkio, blkio->Media->MediaId, blk,
  		    nblks * blkio->Media->BlockSize, buf);
++		if (efipart_done != NULL)
++			efipart_done(!EFI_ERROR(status));
  		break;
+ 	case F_WRITE:
+ 		if (blkio->Media->ReadOnly)
+@@ -1031,7 +1150,7 @@ efipart_readwrite(EFI_BLOCK_IO *blkio, int rw, daddr_t blk, daddr_t nblks,
+ 		return (ENOSYS);
+ 	}
+ 
+-	if (EFI_ERROR(status)) {
++	if (EFI_ERROR(status) && efipart_done == NULL) {
+ 		printf("%s: rw=%d, blk=%ju size=%ju status=%lu\n", __func__, rw,
+ 		    blk, nblks, EFI_ERROR_CODE(status));
+ 	}
 diff --git a/stand/efi/loader/Makefile b/stand/efi/loader/Makefile
 index 567c6a6..8d9a2bb 100644
 --- a/stand/efi/loader/Makefile
@@ -553,10 +573,10 @@ index 0a04768..4002dbb 100644
  	&efihttp_fsops,
 diff --git a/stand/efi/loader/isoboot.c b/stand/efi/loader/isoboot.c
 new file mode 100644
-index 0000000..e06daf9
+index 0000000..3f55a86
 --- /dev/null
 +++ b/stand/efi/loader/isoboot.c
-@@ -0,0 +1,502 @@
+@@ -0,0 +1,632 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -921,28 +941,6 @@ index 0000000..e06daf9
 +	free(d);
 +}
 +
-+COMMAND_SET(isohold, "isohold", NULL, command_isohold);
-+
-+/*
-+ * isohold disk1: keep a disk open, and with it what the loader has read of
-+ * it, until another isohold.  Fails for a disk that can't be opened: without
-+ * a medium, or without a partition table.
-+ */
-+static int
-+command_isohold(int argc, char *argv[])
-+{
-+	static int fd = -1;
-+
-+	if (fd >= 0)
-+		close(fd);
-+	fd = -1;
-+	if (argc > 1 && (fd = open(argv[1], O_RDONLY)) < 0) {
-+		command_errmsg = "can't open the disk";
-+		return (CMD_ERROR);
-+	}
-+	return (CMD_OK);
-+}
-+
 +COMMAND_SET(isodisks, "isodisks", NULL, command_isodisks);
 +
 +/*
@@ -968,17 +966,58 @@ index 0000000..e06daf9
 +/*
 + * isopoll on: from now on a key that waits to be read makes every read from a
 + * disk fail, so that nobody waits for a slow one.
++ * isopoll on icon: the same, but not counted with the disk (below).
 + * isopoll: no longer.  Fails if that happened: what was read since is not to
 + * be relied on, and is to be done again.
++ *
++ * Nothing can stop a read that has begun, and a disk that doesn't answer takes
++ * the firmware seconds each time.  So what is read between the two also ends
++ * for good, until the next isohold, when a read failed after more than a
++ * second, when a second one took that long (the first may have started the
++ * motor), or after POLL_MAX seconds in all.  nextbsd_reads then has the number
++ * of reads, the seconds of the slowest, how many failed, and whether it was
++ * given up.
 + */
-+static bool poll_stopped;
++#define	POLL_SLOW	2	/* the clock has only whole seconds */
++#define	POLL_MAX	15
++
++struct poll {
++	bool	key;		/* stopped for one */
++	bool	gaveup;
++	int	reads, slow, failed;
++	time_t	began, slowest, total;
++};
++
++/* The disk that is searched, and an icon, which can be on another one. */
++static struct poll poll_disk, poll_icon;
++static struct poll *poll = &poll_disk;
 +
 +static bool
-+poll_key(void)
++poll_stop(void)
 +{
-+	if (!poll_stopped && ischar())
-+		poll_stopped = true;
-+	return (poll_stopped);
++	if (!poll->key && ischar())
++		poll->key = true;
++	poll->began = getsecs();
++	return (poll->key || poll->gaveup);
++}
++
++static void
++poll_done(bool worked)
++{
++	time_t took = getsecs() - poll->began;
++
++	if (took < 0)
++		took = 0;
++	poll->reads++;
++	if (!worked)
++		poll->failed++;
++	poll->total += took;
++	if (took > poll->slowest)
++		poll->slowest = took;
++	if (took >= POLL_SLOW && (!worked || ++poll->slow > 1))
++		poll->gaveup = true;
++	if (poll->total >= POLL_MAX)
++		poll->gaveup = true;
 +}
 +
 +COMMAND_SET(isopoll, "isopoll", NULL, command_isopoll);
@@ -986,21 +1025,132 @@ index 0000000..e06daf9
 +static int
 +command_isopoll(int argc, char *argv[] __unused)
 +{
++	char buf[64];
++
 +	if (argc > 1) {
-+		poll_stopped = false;
-+		efipart_stop = poll_key;
++		poll = argc > 2 ? &poll_icon : &poll_disk;
++		if (poll == &poll_icon)
++			memset(poll, 0, sizeof(*poll));
++		poll->key = false;
++		efipart_stop = poll_stop;
++		efipart_done = poll_done;
 +		return (CMD_OK);
 +	}
 +	efipart_stop = NULL;
++	efipart_done = NULL;
++	snprintf(buf, sizeof(buf), "%d %jd %d %d", poll->reads,
++	    (intmax_t)poll->slowest, poll->failed, poll->gaveup);
++	setenv("nextbsd_reads", buf, 1);
 +	command_errmsg = "a key was pressed";
-+	return (poll_stopped ? CMD_ERROR : CMD_OK);
++	return (poll->key ? CMD_ERROR : CMD_OK);
 +}
 +
 +/* Whether a read failed for that. */
 +bool
 +isoboot_stopped(void)
 +{
-+	return (efipart_stop != NULL && poll_stopped);
++	return (efipart_stop != NULL && (poll->key || poll->gaveup));
++}
++
++/*
++ * isoreset disk1: reset a USB disk and have the firmware set it up again, as
++ * a restart of the computer can leave one so that each read takes seconds.
++ * Not for the disk this loader is from.
++ */
++COMMAND_SET(isoreset, "isoreset", NULL, command_isoreset);
++
++static int
++command_isoreset(int argc, char *argv[])
++{
++	struct devdesc dev = { .d_dev = &efipart_hddev };
++	EFI_DEVICE_PATH *node;
++	EFI_BLOCK_IO *blkio;
++	pdinfo_t *pd, *boot;
++	bool usb = false;
++
++	command_errmsg = "not a USB disk that can be reset";
++	if (argc < 2 || strncmp(argv[1], "disk", 4) != 0)
++		return (CMD_ERROR);
++	dev.d_unit = strtoul(argv[1] + 4, NULL, 10);
++	if ((pd = efiblk_get_pdinfo(&dev)) == NULL)
++		return (CMD_ERROR);
++	boot = efiblk_get_pdinfo_by_handle(boot_img->DeviceHandle);
++	if (boot == pd || (boot != NULL && boot->pd_parent == pd))
++		return (CMD_ERROR);
++	for (node = pd->pd_devpath; !IsDevicePathEnd(node);
++	    node = NextDevicePathNode(node))
++		if (DevicePathType(node) == MESSAGING_DEVICE_PATH &&
++		    DevicePathSubType(node) == MSG_USB_DP)
++			usb = true;
++	if (!usb || EFI_ERROR(OpenProtocolByHandle(pd->pd_handle,
++	    &block_io_guid, (void **)&blkio)))
++		return (CMD_ERROR);
++	/*
++	 * Not the extended reset, of its port: firmware can leave the disk
++	 * without an address after that.
++	 */
++	(void) blkio->Reset(blkio, FALSE);
++	(void) BS->DisconnectController(pd->pd_handle, NULL, NULL);
++	(void) BS->ConnectController(pd->pd_handle, NULL, NULL, TRUE);
++	/* If it isn't there any more, efipart_rescan() sees that. */
++	if (!EFI_ERROR(OpenProtocolByHandle(pd->pd_handle, &block_io_guid,
++	    (void **)&blkio)) && pd->pd_blkio != NULL)
++		pd->pd_blkio = blkio;
++	return (CMD_OK);
++}
++
++/* What a disk is, for a person, in nextbsd_disk_kind: "USB, 32 GB". */
++static void
++disk_kind(unsigned unit)
++{
++	struct devdesc dev = { .d_dev = &efipart_hddev, .d_unit = unit };
++	EFI_DEVICE_PATH *node;
++	EFI_BLOCK_IO *blkio;
++	const char *bus = "";
++	pdinfo_t *pd;
++	char buf[48];
++
++	unsetenv("nextbsd_disk_kind");
++	if ((pd = efiblk_get_pdinfo(&dev)) == NULL ||
++	    EFI_ERROR(OpenProtocolByHandle(pd->pd_handle, &block_io_guid,
++	    (void **)&blkio)))
++		return;
++	for (node = pd->pd_devpath; !IsDevicePathEnd(node);
++	    node = NextDevicePathNode(node))
++		if (DevicePathType(node) == MESSAGING_DEVICE_PATH &&
++		    DevicePathSubType(node) == MSG_USB_DP)
++			bus = "USB, ";
++	snprintf(buf, sizeof(buf), "%s%ju GB", bus,
++	    (uintmax_t)(blkio->Media->LastBlock + 1) *
++	    blkio->Media->BlockSize / 1000000000);
++	setenv("nextbsd_disk_kind", buf, 1);
++}
++
++COMMAND_SET(isohold, "isohold", NULL, command_isohold);
++
++/*
++ * isohold disk1: keep a disk open, and with it what the loader has read of
++ * it, until another isohold.  Fails for a disk that can't be opened: without
++ * a medium, or without a partition table.
++ */
++static int
++command_isohold(int argc, char *argv[])
++{
++	static int fd = -1;
++
++	if (fd >= 0)
++		close(fd);
++	fd = -1;
++	if (argc < 2) {
++		memset(&poll_disk, 0, sizeof(poll_disk));
++		return (CMD_OK);
++	}
++	disk_kind(strtoul(argv[1] + 4, NULL, 10));
++	if ((fd = open(argv[1], O_RDONLY)) < 0) {
++		command_errmsg = "can't open the disk";
++		return (CMD_ERROR);
++	}
++	return (CMD_OK);
 +}
 +
 +COMMAND_SET(isoboot, "isoboot", "start a disc image file", command_isoboot);
@@ -5528,6 +5678,99 @@ index 50b2cd7..2d5394b 100644
  
  FILESDIR=  /boot/images
  
+diff --git a/stand/liblua/gfx_utils.c b/stand/liblua/gfx_utils.c
+index e1d3deb..b193871 100644
+--- a/stand/liblua/gfx_utils.c
++++ b/stand/liblua/gfx_utils.c
+@@ -87,6 +87,54 @@ lua_term_putimage(lua_State *L)
+ 	return 1;
+ }
+ 
++/*
++ * NextBSD: the Startup Manager draws the same few small pictures for each key;
++ * they are read once.  Others are read each time, as before.
++ */
++#define	KEPT		32
++#define	KEPT_BYTES	(8 * 1024 * 1024)
++
++static struct {
++	char	*name;
++	png_t	png;
++} kept[KEPT];
++static int nkept;
++static size_t kept_bytes;
++
++static int
++kept_open(png_t *png, const char *name)
++{
++	size_t bytes;
++	int error, i;
++
++	for (i = 0; i < nkept; i++) {
++		if (strcmp(kept[i].name, name) == 0) {
++			*png = kept[i].png;
++			return (PNG_NO_ERROR);
++		}
++	}
++	if ((error = png_open(png, name)) != PNG_NO_ERROR)
++		return (error);
++	bytes = (size_t)png->width * png->height * png->bpp;
++	if (strstr(name, "/nextbsd-") == NULL || nkept == KEPT ||
++	    bytes > KEPT_BYTES - kept_bytes ||
++	    (kept[nkept].name = strdup(name)) == NULL)
++		return (error);
++	(void) close(png->fd);
++	png->fd = -1;
++	kept_bytes += bytes;
++	kept[nkept++].png = *png;
++	return (error);
++}
++
++static void
++kept_close(png_t *png)
++{
++	/* A kept one is closed already, and its picture stays. */
++	if (png->fd != -1)
++		(void) png_close(png);
++}
++
+ static int
+ lua_fb_putimage(lua_State *L)
+ {
+@@ -108,13 +156,13 @@ lua_fb_putimage(lua_State *L)
+ 	y2 = luaL_checknumber(L, 5);
+ 	f = luaL_checknumber(L, 6);
+ 
+-	if ((error = png_open(&png, name)) != PNG_NO_ERROR) {
++	if ((error = kept_open(&png, name)) != PNG_NO_ERROR) {
+ 		if (f & FL_PUTIMAGE_DEBUG)
+ 			printf("%s\n", png_error_string(error));
+ 	} else {
+ 		if (gfx_fb_putimage(&png, x1, y1, x2, y2, f) == 0)
+ 			ret = 1;
+-		(void) png_close(&png);
++		kept_close(&png);
+ 	}
+ 	lua_pushboolean(L, ret);
+ 	return 1;
+@@ -402,7 +450,7 @@ lua_fb_putmask(lua_State *L)
+ 	g = luaL_checkinteger(L, 5) & 0xff;
+ 	b = luaL_checkinteger(L, 6) & 0xff;
+ 
+-	if (png_open(&png, name) == PNG_NO_ERROR) {
++	if (kept_open(&png, name) == PNG_NO_ERROR) {
+ 		if (png.color_type == PNG_TRUECOLOR_ALPHA) {
+ 			/*
+ 			 * The decoded image is width * height * 4 bytes.
+@@ -419,7 +467,7 @@ lua_fb_putmask(lua_State *L)
+ 			    y + png.height, FL_PUTIMAGE_NOSCROLL) == 0)
+ 				ret = 1;
+ 		}
+-		(void) png_close(&png);
++		kept_close(&png);
+ 	}
+ 	lua_pushboolean(L, ret);
+ 	return 1;
 diff --git a/stand/libsa/Makefile b/stand/libsa/Makefile
 index a0bc47f..64b7c4c 100644
 --- a/stand/libsa/Makefile
@@ -6789,10 +7032,10 @@ index ad1d210..4e54943 100644
  function cli.boot(...)
 diff --git a/stand/lua/iso.lua b/stand/lua/iso.lua
 new file mode 100644
-index 0000000..d10d187
+index 0000000..ccc142b
 --- /dev/null
 +++ b/stand/lua/iso.lua
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,398 @@
 +--
 +-- SPDX-License-Identifier: BSD-2-Clause
 +--
@@ -6894,6 +7137,9 @@ index 0000000..d10d187
 +local known = " "			-- disks seen, as in nextbsd_disks
 +local part = 0				-- partition of the first in the queue
 +local held = nil			-- whether that disk could be opened
++local spent = 0				-- seconds spent on that disk
++local reset = {}			-- disks that were reset
++local resets = 3			-- how many more may be
 +
 +-- See which disks came and went.  Returns whether any did.  Takes the images
 +-- of those that went from the list, if there is one.
@@ -6924,7 +7170,7 @@ index 0000000..d10d187
 +	if queue[1] ~= nil and
 +	    now:find(" " .. queue[1].disk .. " ", 1, true) == nil then
 +		loader.command("isohold")
-+		held, part = nil, 0
++		held, part, spent = nil, 0, 0
 +	end
 +	queue, found, known = keep(queue), keep(found), now
 +	if list ~= nil then
@@ -7001,6 +7247,11 @@ index 0000000..d10d187
 +			return false
 +		end
 +		local n = queue[1].disk
++		local began = loader.time()
++		local giveup = false
++		if polite then
++			loader.command("isopoll", "on")
++		end
 +		if held == nil then
 +			-- While the disk itself is open, what was read from
 +			-- it is kept.  It can't be without a medium or a
@@ -7010,12 +7261,21 @@ index 0000000..d10d187
 +		end
 +		local new = held and part < PARTS and
 +		    look("disk" .. n .. "p" .. part + 1) or nil
-+		if polite and loader.command("isopoll") ~= 0 then
-+			-- A key: this one again later.
-+			if part == 0 then
-+				held = nil
++		if polite then
++			local stopped = loader.command("isopoll") ~= 0
++			local reads = loader.getenv("nextbsd_reads") or ""
++
++			-- One that answers this slowly has nobody waiting for
++			-- it: what was found on it so far stays.
++			spent = spent + loader.time() - began
++			giveup = reads:sub(-2) == " 1" or spent >= 20
++			if stopped and not giveup then
++				-- A key: this one again later.
++				if part == 0 then
++					held = nil
++				end
++				return true, n
 +			end
-+			return true, n
 +		end
 +		for _, v in ipairs(new or {}) do
 +			v.disk = n
@@ -7023,24 +7283,25 @@ index 0000000..d10d187
 +			insert(list, v)
 +		end
 +		part = part + 1
-+		if not held or part >= PARTS then
++		if not held or part >= PARTS or giveup then
 +			loader.command("isohold")
-+			held = nil
++			held, spent = nil, 0
++			if giveup and not reset[n] and resets > 0 then
++				-- Once more after a reset, if it's a USB disk.
++				reset[n] = true
++				resets = resets - 1
++				if loader.command("isoreset", "disk" .. n) == 0 then
++					part = 0
++					return true, n, true
++				end
++			end
 +			for i = 1, #queue do
 +				queue[i] = queue[i + 1]
 +			end
 +		end
 +		return #queue > 0, n
 +	end
-+	if not polite then
-+		return step
-+	end
-+	return function()
-+		loader.command("isopoll", "on")
-+		local more, n = step()
-+		loader.command("isopoll")
-+		return more, n
-+	end
++	return step
 +end
 +
 +function iso.list(everywhere)
@@ -7282,7 +7543,7 @@ index 0000000..af0089d
 +"*T*$+T'$,T$$",
 +}
 diff --git a/stand/lua/startup.lua b/stand/lua/startup.lua
-index 92b8f73..ac29661 100644
+index 92b8f73..6267956 100644
 --- a/stand/lua/startup.lua
 +++ b/stand/lua/startup.lua
 @@ -16,9 +16,13 @@
@@ -7654,7 +7915,7 @@ index 92b8f73..ac29661 100644
  	if sel ~= 1 then
  		loader.setenv("vfs.root.mountfrom", v.be)
  		loader.setenv("currdev", v.be .. ":")
-@@ -264,67 +467,167 @@ end
+@@ -264,67 +467,186 @@ end
  -- Show the Startup Manager.  With secs, it counts down and starts the
  -- usual version at zero unless a key is pressed first.  Returns only when
  -- Esc asks for the prompt (or there is nothing to choose); a choice boots.
@@ -7734,7 +7995,7 @@ index 92b8f73..ac29661 100644
 -		if k == nil then
 +		local new = k == nil and iconless(list) or nil
 +		if new ~= nil then
-+			loader.command("isopoll", "on")
++			loader.command("isopoll", "on", "icon")
 +			local has = icon("load", new, geo.scale)
 +			-- Not if a key came between: later again.
 +			if loader.command("isopoll") == 0 then
@@ -7743,21 +8004,40 @@ index 92b8f73..ac29661 100644
 +			end
 +		elseif k == nil and more ~= nil then
 +			local n, cur = #list, list[sel]
-+			local again, disk = more()
++			local again, disk, wasreset = more()
 +			local now = loader.time()
 +
 +			if disk ~= nil then
-+				slow[disk] = (slow[disk] or 0) + now - since
++				local v = slow[disk] or { time = 0 }
++
++				v.time = v.time + now - since
++				local reads = loader.getenv("nextbsd_reads") or ""
++				v.reads, v.most, v.failed =
++				    reads:match("(%d+) (%d+) (%d+)")
++				if wasreset then
++					v.before = (v.reads or "?") ..
++					    " reads up to " .. (v.most or "?") ..
++					    " s, " .. (v.failed or "?") ..
++					    " failed, reset, "
++				end
++				v.kind = loader.getenv("nextbsd_disk_kind")
++				slow[disk] = v
 +			end
 +			since = now
 +			if not again then
 +				more = nil
 +				dirty = true
-+				for i, t in pairs(slow) do
-+					if t >= 2 then
-+						total = total + t
++				for i, v in pairs(slow) do
++					if v.time >= 2 then
++						total = total + v.time
 +						took = took .. ", disk " .. i ..
-+						    " " .. t .. " s"
++						    " (" .. (v.kind or "?") ..
++						    "): " .. v.time .. " s, " ..
++						    (v.before or "") ..
++						    (v.reads or "?") ..
++						    " reads up to " ..
++						    (v.most or "?") .. " s, " ..
++						    (v.failed or "?") .. " failed"
 +					end
 +				end
 +				slow = {}
@@ -7841,7 +8121,7 @@ index 92b8f73..ac29661 100644
  				-- The boot failed: back to the prompt with its message.
  				loader.perform("boot-video text")
  				return true
-@@ -342,4 +645,94 @@ function startup.run(secs)
+@@ -342,4 +664,94 @@ function startup.run(secs)
  	end
  end
  

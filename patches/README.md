@@ -426,6 +426,13 @@ from a disk): only a new one is searched, and the images of one that is gone
 go too. Whether the firmware notices a disk while the loader runs is up to the
 firmware.
 
+A restart can leave a USB disk so that every read takes seconds, until it has
+been unplugged or the computer turned off. No read can be stopped once it has
+begun, so the search leaves a disk after its second slow read, resets it and
+has the firmware set it up again (`isoreset`), and tries once more. A disk
+that is still slow, or isn't on USB, is given up: only what was found on it by
+then is shown.
+
 The Startup Manager has no words but the names, and no colours but in an
 image's own icon. Left and right choose, Return starts, and Esc opens the
 loader prompt. The countdown is a ring around the button that empties, with a
