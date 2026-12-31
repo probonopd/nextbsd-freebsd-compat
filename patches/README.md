@@ -238,7 +238,7 @@ byte-identical copy of nextbsd-kernel's
 The boot.efi paint (nextbsd/nextbsd-freebsd-compat#79). In boot-video
 graphics mode, `loader.lua` paints in one pass right after
 `efi-autoresizecons`: the `bootsplash_style` background (`black`
-`#000000`, also when unset, or `grey` `#5F6770`) as one exact-RGB fill;
+`#000000`, also when unset, or `grey` `#BEBEBE`) as one exact-RGB fill;
 the NextBSD logo centred on `height/2` at 1x or 2x; and spinner frame 0,
 40 px (80 px at 2x), white on black or black on grey (no longer since
 `0020`).
@@ -395,7 +395,9 @@ new and BSD-2-Clause; none of it is Ventoy's (GPL).
 - **At the prompt:** `isoboot` lists what it found, `isoboot name.iso
   [argument ...]` starts one. The Startup Manager opened with Option or
   `boot -r` (`0022`) shows them after the installed versions; the timed one
-  doesn't look for them.
+  doesn't look for them. Those on other disks are added while it is on the
+  screen, as a slow disk can take seconds to answer. If it took 3 seconds or
+  more to appear, it says what they went to.
 
 A disk with images and no system of its own starts one of them by itself:
 
@@ -412,6 +414,17 @@ firmware keeps it for the loader; not all do, and none before it has started
 the keyboard. On a disk with a system, Space at that moment opens the Startup
 Manager as Option does.
 
+The Startup Manager has no hints and no colours: left and right choose,
+Return starts, Esc opens the loader prompt, and V or S is brighter (darker on
+grey) while it is on. A name too long for its tile is shown whole below. Its
+text is in X.Org's Helvetica (`font-adobe-100dpi`),
+14 and 18 points, or 24 on a screen with twice the pixels.
+`scripts/helvetica-lua.py` makes `stand/lua/helvetica*.lua` from it; its
+copyright notice is in those files. With `bootsplash_style="grey"` in
+`/boot/loader.conf` the background is the grey of the boot splash and the
+text dark. That grey is `#BEBEBE` from this patch on, as in the kernel and
+LoginWindow.
+
 The choice is kept in `/boot/isoboot.last` (`nextbsd_iso_last`), a file of
 512 bytes that whoever makes the disk has to put there, on UFS or FAT: the loader
 can write over a file, but not make one. Without it nothing is remembered.
@@ -427,6 +440,15 @@ wget https://raw.githubusercontent.com/probonopd/nextbsd-freebsd-compat/claude/l
 sudo sh make-iso-disk.sh                   # lists the disks
 sudo sh make-iso-disk.sh sdb               # asks, then erases sdb
 sudo sh make-iso-disk.sh sdb ~/some.iso    # with an image that is there already
+```
+
+`scripts/update-iso-disk.sh` puts a newer loader on such a disk. It erases
+nothing: the images, the choice among them and `loader.conf` stay. A disk
+that `make-iso-disk.sh` didn't make is refused. One with UFS can only be
+updated on NextBSD.
+
+```sh
+sudo sh update-iso-disk.sh sdb
 ```
 
 How it works: `loader.efi` publishes an EFI block device that reads the
