@@ -6,7 +6,7 @@ name: Loader for testing (isoboot)
 on:
   push:
     branches: ['claude/loving-euler-rtoisc']
-    paths: ['patches/**.patch', 'patches/series', 'src-overlay/**', '.github/workflows/loader-test.yml']
+    paths: ['patches/**.patch', 'patches/series', 'src-overlay/**', 'scripts/*-iso-disk.sh', '.github/workflows/loader-test.yml']
   workflow_dispatch:
 
 concurrency:
