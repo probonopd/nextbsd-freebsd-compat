@@ -94,6 +94,7 @@ jobs:
           body: |
             The boot loader with `isoboot`, for testing only.
             `make-iso-disk.sh` makes a disk that starts .iso files with it (NextBSD, Linux). It erases the disk.
+            `update-iso-disk.sh` updates only the loader on such a disk, and leaves its images alone.
             Build log: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
             Commit: ${{ github.sha }}
           prerelease: true
@@ -102,3 +103,4 @@ jobs:
           files: |
             out/*.tar.gz
             scripts/make-iso-disk.sh
+            scripts/update-iso-disk.sh
