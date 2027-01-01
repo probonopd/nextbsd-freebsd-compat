@@ -394,18 +394,9 @@ new and BSD-2-Clause; none of it is Ventoy's (GPL).
   possible for a file on a server; `isoboot` says so.
 - **ZFS:** the pool has to be on one disk or a mirror, and the file neither
   compressed nor encrypted, as its data has to be on the disk as it is;
-  `isoboot` says which of these it is. So the images need a dataset without
-  compression, with large records so that they are in few pieces. The loader
-  finds datasets by name, not by their mount point: `zroot/Local` with the
-  rest of the path in it, or one for the last folder alone. The folders
-  between are only names (`canmount=off`; not `zfs create -p`, which would
-  mount empty datasets over what `/Local/Library` has):
-
-      zfs create -o canmount=off zroot/Local/Library
-      zfs create -o canmount=off zroot/Local/Library/Boot
-      zfs create -o compression=off -o recordsize=1M zroot/Local/Library/Boot/Images
-
-  Files that were there before have to be copied in again.
+  `isoboot` says which of these it is. The pool has to be prepared for that:
+  [ZFS-ISO-BOOT.md](../ZFS-ISO-BOOT.md) has the commands. The loader finds
+  datasets by name, not by their mount point.
 - **At the prompt:** `isoboot` lists what it found, `isoboot name.iso
   [argument ...]` starts one. The Startup Manager opened with Option or
   `boot -r` (`0022`) shows them after the installed versions; the timed one
