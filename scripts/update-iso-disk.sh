@@ -131,7 +131,9 @@ attach() {
 
 # Look before anything is written.
 attach "$DATA" "$DATA_TYPE" "$TMP/data" -r
-[ -f "$MNT/boot/isoboot.last" ] && [ -f "$MNT/boot/lua/iso.lua" ] &&
+# The file with the choice was called isoboot.last at first.
+{ [ -f "$MNT/boot/isoboot.default" ] || [ -f "$MNT/boot/isoboot.last" ]; } &&
+    [ -f "$MNT/boot/lua/iso.lua" ] &&
     [ ! -e "$MNT/boot/kernel/kernel" ] &&
     [ ! -e "$MNT/boot/kernel/kernel.gz" ] || die "$OTHER"
 umount "$TMP/data" 2>/dev/null || true
@@ -186,11 +188,12 @@ say "getting the loader"
 get "$LOADER" "$TMP/loader.tgz"
 get_scripts
 tar -C "$TMP/files" -xzf "$TMP/loader.tgz"
-grep -q '^function iso.only' "$TMP/files/boot/lua/iso.lua" 2>/dev/null &&
+grep -q 'isoboot\.default' "$TMP/files/boot/lua/iso.lua" 2>/dev/null &&
     [ -s "$TMP/files/boot/loader.efi" ] ||
     die "$LOADER is not a loader that starts images by itself"
 # These are the disk's own.
-rm -f "$TMP/files/boot/loader.conf" "$TMP/files/boot/isoboot.last"
+rm -f "$TMP/files/boot/loader.conf" "$TMP/files/boot/isoboot.default" \
+    "$TMP/files/boot/isoboot.last"
 
 say "updating the loader's files on $DATA"
 # A UFS that was unplugged without being ejected can only be mounted
@@ -217,6 +220,15 @@ sync
 (cd "$TMP/files" && find -L boot -type f) | while read -r f; do
 	cmp "$TMP/files/$f" "$TO/$f" || die "$f was not written properly"
 done || exit 1
+# The new loader is there: give the file with the choice its new name.
+if [ -f "$TO/boot/isoboot.last" ]; then
+	if [ -f "$TO/boot/isoboot.default" ]; then
+		rm -f "$TO/boot/isoboot.last"
+	else
+		mv "$TO/boot/isoboot.last" "$TO/boot/isoboot.default" ||
+		    die "can't rename /boot/isoboot.last"
+	fi
+fi
 
 # Filer hides the names listed in the root's .hidden, one to a line.  Its
 # folder boot/ is the loader's: add "boot" once, and leave the rest alone.

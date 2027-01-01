@@ -462,7 +462,7 @@ it is drawn at 96, or 192 with twice the pixels, and smaller ones aren't made
 larger. Icons are read after the choice is on the screen, so that they don't
 delay it. `.img` files without an ISO 9660 file system have none.
 
-The choice is kept in `/boot/isoboot.last` (`nextbsd_iso_last`), a file of
+The choice is kept in `/boot/isoboot.default` (`nextbsd_iso_default`), a file of
 512 bytes that whoever makes the disk has to put there, on UFS or FAT: the loader
 can write over a file, but not make one. Without it nothing is remembered. It
 has the image's path in the first line, without a disk or pool, and line breaks

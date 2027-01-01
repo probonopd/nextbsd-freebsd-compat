@@ -374,7 +374,7 @@ get "$LOADER" "$TMP/loader.tgz"
 get_scripts
 tar -C "$TMP/files" -xzf "$TMP/loader.tgz"
 # An older one stops at its prompt on a disk without a system.
-grep -q '^function iso.only' "$TMP/files/boot/lua/iso.lua" 2>/dev/null ||
+grep -q 'isoboot\.default' "$TMP/files/boot/lua/iso.lua" 2>/dev/null ||
     die "$LOADER is not a loader that starts images by itself"
 
 echo
@@ -411,9 +411,9 @@ TO=$MNT
 # FAT has no links and no owners.
 cp -RL "$TMP/files/boot" "$TO/"
 # There is no system on the disk, only images, so the loader starts one of
-# them.  It keeps the last choice in this file, whose size it can't change.
+# them.  It keeps the choice in this file, whose size it can't change.
 dd if=/dev/zero bs=512 count=1 2>/dev/null | tr '\0' '\n' \
-    > "$TO/boot/isoboot.last"
+    > "$TO/boot/isoboot.default"
 cat > "$TO/boot/loader.conf" <<'CONF'
 autoboot_delay="0"
 beastie_disable="YES"

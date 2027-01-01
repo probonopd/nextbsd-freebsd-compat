@@ -138,7 +138,7 @@ finds, and `isoboot nextbsd.iso` starts one or says why it can't.
 ## Choose which ISO starts
 
 This is **the same as on every other file system**: the file
-`/boot/isoboot.last` has the path of the ISO. It decides what starts on a disk
+`/boot/isoboot.default` has the path of the ISO. It decides what starts on a disk
 that has ISOs and no system of its own; otherwise the installed system starts.
 
 - It is exactly **512 bytes** long.
@@ -150,7 +150,7 @@ that has ISOs and no system of its own; otherwise the installed system starts.
 To write it:
 
 ```sh
-{ echo "/Local/Library/Boot/Images/nextbsd.iso"; yes ''; } | head -c 512 | sudo tee /boot/isoboot.last > /dev/null
+{ echo "/Local/Library/Boot/Images/nextbsd.iso"; yes ''; } | head -c 512 | sudo tee /boot/isoboot.default > /dev/null
 ```
 
 The `/boot` that counts is the one of the disk the loader starts from:
