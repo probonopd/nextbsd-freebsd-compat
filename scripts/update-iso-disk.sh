@@ -218,6 +218,15 @@ sync
 	cmp "$TMP/files/$f" "$TO/$f" || die "$f was not written properly"
 done || exit 1
 
+# Filer hides the names listed in the root's .hidden, one to a line.  Its
+# folder boot/ is the loader's: add "boot" once, and leave the rest alone.
+H="$TO/.hidden"
+if [ ! -f "$H" ] || ! tr -d '\r' < "$H" | grep -qx boot; then
+	# A last line without its newline would get "boot" on the end.
+	[ ! -s "$H" ] || [ "$(tail -c 1 "$H" | wc -l | tr -d ' ')" = 1 ] ||
+	    echo >> "$H"
+	echo boot >> "$H"
+fi
 put_scripts "$TO" "$DATA"
 
 say "updating the boot program on $ESP"
