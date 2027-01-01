@@ -14,7 +14,6 @@ it.
 - [Check it](#check-it)
 - [Choose which ISO starts](#choose-which-iso-starts)
 - [While a system runs from an ISO](#while-a-system-runs-from-an-iso)
-- [Undo a wrong `zfs create -p`](#undo-a-wrong-zfs-create--p)
 - [Messages](#messages)
 - [Why it is like this](#why-it-is-like-this)
 
@@ -22,7 +21,6 @@ it.
 
 1. The ISOs need **a dataset of their own, with compression off**.
 2. Create it with the [three commands](#prepare-the-pool) below.
-   **Never with `zfs create -p`**: that hides what is in `/Local/Library`.
 3. Copy ISOs that are already in the pool with **`dd`, not `cp`**: `cp` can
    leave them compressed.
 
@@ -184,43 +182,6 @@ Deleted ISOs take up room until the snapshot is gone:
 sudo zfs destroy zroot/Local/Library/Boot/Images@isos
 ```
 
-## Undo a wrong `zfs create -p`
-
-An earlier version of these instructions had one command with `zfs create -p`.
-It makes `zroot/Local/Library` a mounted, empty dataset on top of the folder
-`/Local/Library`. What was in the folder is **hidden, not deleted**.
-
-See whether that is the case. It is if `zroot/Local/Library` has `yes` under
-`MOUNTED`:
-
-```sh
-zfs list -r -o name,canmount,mounted,mountpoint zroot/Local
-```
-
-If you saved anything in `/Local/Library` since, other than in
-`Boot/Images`, copy it elsewhere first: these commands hide that instead.
-Then, in this order:
-
-```sh
-sudo zfs unmount zroot/Local/Library/Boot/Images
-```
-
-```sh
-sudo zfs set canmount=off zroot/Local/Library/Boot
-```
-
-```sh
-sudo zfs set canmount=off zroot/Local/Library
-```
-
-```sh
-sudo zfs mount zroot/Local/Library/Boot/Images
-```
-
-`/Local/Library` has its files again, and the ISOs are where they were. If one
-of the commands says `pool or dataset is busy`, a program is using the folder:
-close it, or restart and try again.
-
 ## Messages
 
 | `isoboot` says it can't be started from where it is, as ... | What to do |
@@ -251,6 +212,6 @@ In QEMU, on amd64: NextBSD, FreeBSD and Devuan live images from a pool on one
 disk, and NextBSD from a mirror, all to the desktop; pools that are plugged in
 and out while the picker is open; compressed and encrypted ones, which are
 refused or not listed; and the commands on this page for making the dataset,
-copying, choosing and undoing. Not tested: real hardware, a stripe, RAID-Z, a
+copying and choosing. Not tested: real hardware, a stripe, RAID-Z, a
 pool that is too full, a removed disk, and deleting an ISO that has a
 snapshot.
