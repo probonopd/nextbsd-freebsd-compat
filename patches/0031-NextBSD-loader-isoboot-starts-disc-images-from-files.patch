@@ -96,11 +96,11 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/lua/bitmapfont10.lua         | 214 +++++++++
  stand/lua/bitmapfont18.lua         | 214 +++++++++
  stand/lua/cli.lua                  |  49 +-
- stand/lua/iso.lua                  | 510 ++++++++++++++++++++
+ stand/lua/iso.lua                  | 501 +++++++++++++++++++
  stand/lua/loader.lua               |  25 +-
  stand/lua/ring.lua                 |  52 ++
  stand/lua/startup.lua              | 548 ++++++++++++++++++---
- 40 files changed, 7861 insertions(+), 100 deletions(-)
+ 40 files changed, 7852 insertions(+), 100 deletions(-)
 
 diff --git a/stand/common/bcache.c b/stand/common/bcache.c
 index f4805cb..7b99d57 100644
@@ -7511,10 +7511,10 @@ index ad1d210..4e54943 100644
  function cli.boot(...)
 diff --git a/stand/lua/iso.lua b/stand/lua/iso.lua
 new file mode 100644
-index 0000000..c3e465f
+index 0000000..ad9a3cf
 --- /dev/null
 +++ b/stand/lua/iso.lua
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,501 @@
 +--
 +-- SPDX-License-Identifier: BSD-2-Clause
 +--
@@ -7932,16 +7932,7 @@ index 0000000..c3e465f
 +local LAST = 512
 +
 +local function choiceFile()
-+	local file = loader.getenv("nextbsd_iso_default") or
-+	    "/boot/isoboot.default"
-+	local old = "/boot/isoboot.last"
-+
-+	-- Disks made before it was renamed have the old one.
-+	if lfs.attributes(file, "mode") == nil and
-+	    lfs.attributes(old, "mode") ~= nil then
-+		return old
-+	end
-+	return file
++	return loader.getenv("nextbsd_iso_default") or "/boot/isoboot.default"
 +end
 +
 +local function path(file)
