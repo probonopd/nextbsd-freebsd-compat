@@ -389,9 +389,23 @@ new and BSD-2-Clause; none of it is Ventoy's (GPL).
   partition of its own, that is `/Library/Boot/Images` on it.
   `nextbsd_iso_path` in loader.conf replaces the list (`;` between
   directories, which can name a device: `disk1p1:/images`).
-- **File systems:** FAT, exFAT (new in the loader, read-only) and UFS. The
-  image's kernel is told which sectors the file has, and that isn't possible
-  for a file on ZFS or a server; `isoboot` says so.
+- **File systems:** FAT, exFAT (new in the loader, read-only), UFS and ZFS.
+  The image's kernel is told which sectors the file has, and that isn't
+  possible for a file on a server; `isoboot` says so.
+- **ZFS:** the pool has to be on one disk or a mirror, and the file neither
+  compressed nor encrypted, as its data has to be on the disk as it is;
+  `isoboot` says which of these it is. So the images need a dataset without
+  compression, with large records so that they are in few pieces. The loader
+  finds datasets by name, not by their mount point: `zroot/Local` with the
+  rest of the path in it, or one for the last folder alone. The folders
+  between are only names (`canmount=off`; not `zfs create -p`, which would
+  mount empty datasets over what `/Local/Library` has):
+
+      zfs create -o canmount=off zroot/Local/Library
+      zfs create -o canmount=off zroot/Local/Library/Boot
+      zfs create -o compression=off -o recordsize=1M zroot/Local/Library/Boot/Images
+
+  Files that were there before have to be copied in again.
 - **At the prompt:** `isoboot` lists what it found, `isoboot name.iso
   [argument ...]` starts one. The Startup Manager opened with Option or
   `boot -r` (`0022`) shows them after the installed versions; the timed one
@@ -459,7 +473,11 @@ delay it. `.img` files without an ISO 9660 file system have none.
 
 The choice is kept in `/boot/isoboot.last` (`nextbsd_iso_last`), a file of
 512 bytes that whoever makes the disk has to put there, on UFS or FAT: the loader
-can write over a file, but not make one. Without it nothing is remembered.
+can write over a file, but not make one. Without it nothing is remembered. It
+has the image's path in the first line, without a disk or pool, and line breaks
+up to its size; line breaks alone for none. It is the same for images on every
+file system (on ZFS with the folders that are datasets: the path as it is when
+mounted). The loader reads the file on ZFS and exFAT too, but can't write it.
 
 `scripts/make-iso-disk.sh` makes such a disk on NextBSD or Linux, on a USB
 stick, an SSD or any other disk that isn't in use, with the newest

@@ -5,8 +5,8 @@ Subject: [PATCH] NextBSD: loader: isoboot starts disc images from their files
 
 A computer with NextBSD can start an installer or live image from its
 .iso file, without a USB stick or a disc for each.  The file stays on its
-FAT, exFAT or UFS partition; it is not unpacked, written to or loaded into
-memory.
+FAT, exFAT or UFS partition, or in a ZFS pool on one disk or a mirror, if it
+isn't compressed there; it is not unpacked, written to or loaded into memory.
 
 loader.efi gives the firmware a block device that reads the file's sectors
 and starts the image's own boot program from it.  Because that device ends
@@ -45,6 +45,10 @@ What its keys do and its countdown are symbols, not English words.
 An image with a /.VolumeIcon.icns or /.VolumeIcon.png on its ISO 9660 file
 system is shown with that.  It is read while the choice is on the screen.
 
+The loader read a dataset of the pool it was started from as if it were the
+one that is its root, whichever was asked for, and kept a copy of each it
+opened; both are fixed, as images are in datasets of their own.
+
 New: the isoboot command, stand/lua/iso.lua, which finds the images for it
 and for the Startup Manager, and exFAT (read-only) in libsa.
 
@@ -59,17 +63,18 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/common/bcache.c              |   9 +-
  stand/common/gfx_fb.c              |   3 +-
  stand/common/nbsd_boot_video.h     |   2 +-
- stand/efi/include/efilib.h         |   4 +
+ stand/efi/include/efilib.h         |   5 +
  stand/efi/libefi/efi_console.c     |  51 +-
  stand/efi/libefi/efipart.c         | 127 ++++-
+ stand/efi/libefi/efizfs.c          |   1 +
  stand/efi/loader/Makefile          |  90 ++++
  stand/efi/loader/conf.c            |   1 +
- stand/efi/loader/isoboot.c         | 632 ++++++++++++++++++++++++
+ stand/efi/loader/isoboot.c         | 680 ++++++++++++++++++++++++++
  stand/efi/loader/isoboot.h         |  67 +++
  stand/efi/loader/isoboot_bsd.c     | 471 ++++++++++++++++++
- stand/efi/loader/isoboot_disc.c    | 746 ++++++++++++++++++++++++++++
- stand/efi/loader/isoboot_disc.h    | 125 +++++
- stand/efi/loader/isoboot_freebsd.c | 365 ++++++++++++++
+ stand/efi/loader/isoboot_disc.c    | 760 +++++++++++++++++++++++++++++
+ stand/efi/loader/isoboot_disc.h    | 126 +++++
+ stand/efi/loader/isoboot_freebsd.c | 377 +++++++++++++++
  stand/efi/loader/isoboot_icon.c    | 513 ++++++++++++++++++++
  stand/efi/loader/isoboot_initrd.c  | 733 ++++++++++++++++++++++++++++
  stand/efi/loader/isoboot_linux.c   | 963 +++++++++++++++++++++++++++++++++++++
@@ -84,15 +89,18 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/libsa/exfat.c                | 499 +++++++++++++++++++
  stand/libsa/stand.h                |   9 +
  stand/libsa/ufs.c                  |  37 ++
+ stand/libsa/zfs/libzfs.h           |   4 +
+ stand/libsa/zfs/zfs.c              | 135 +++++-
+ stand/libsa/zfs/zfsimpl.c          | 158 +++++-
  stand/lua/Makefile                 |   4 +
  stand/lua/bitmapfont10.lua         | 214 +++++++++
  stand/lua/bitmapfont18.lua         | 214 +++++++++
  stand/lua/cli.lua                  |  49 +-
- stand/lua/iso.lua                  | 398 +++++++++++++++
+ stand/lua/iso.lua                  | 500 +++++++++++++++++++
  stand/lua/loader.lua               |  25 +-
  stand/lua/ring.lua                 |  52 ++
  stand/lua/startup.lua              | 548 ++++++++++++++++++---
- 36 files changed, 7380 insertions(+), 95 deletions(-)
+ 40 files changed, 7851 insertions(+), 100 deletions(-)
 
 diff --git a/stand/common/bcache.c b/stand/common/bcache.c
 index f4805cb..7b99d57 100644
@@ -149,18 +157,19 @@ index 0aef4a0..3f36405 100644
   *
   *   out = (src * a + dst * (255 - a) + 127) / 255     per 8-bit channel.
 diff --git a/stand/efi/include/efilib.h b/stand/efi/include/efilib.h
-index e192043..141289c 100644
+index e192043..d9e1495 100644
 --- a/stand/efi/include/efilib.h
 +++ b/stand/efi/include/efilib.h
-@@ -60,6 +60,7 @@ typedef struct pdinfo
+@@ -60,6 +60,8 @@ typedef struct pdinfo
  	void			*pd_bcache;	/* buffer cache data */
  	struct pdinfo		*pd_parent;	/* Linked items (eg partitions) */
  	struct devsw		*pd_devsw;	/* Back pointer to devsw */
 +	bool			pd_gone;	/* unplugged (efipart_rescan) */
++	bool			pd_zfs;		/* searched for ZFS pools */
  } pdinfo_t;
  
  pdinfo_list_t *efiblk_get_pdinfo_list(struct devsw *dev);
-@@ -154,5 +155,8 @@ bool efi_guid_to_name(EFI_GUID *, char **);
+@@ -154,5 +156,8 @@ bool efi_guid_to_name(EFI_GUID *, char **);
  
  /* efipart.c */
  int	efipart_inithandles(void);
@@ -451,6 +460,18 @@ index 3df6034..2028266 100644
  		printf("%s: rw=%d, blk=%ju size=%ju status=%lu\n", __func__, rw,
  		    blk, nblks, EFI_ERROR_CODE(status));
  	}
+diff --git a/stand/efi/libefi/efizfs.c b/stand/efi/libefi/efizfs.c
+index 1c80f1a..1397059 100644
+--- a/stand/efi/libefi/efizfs.c
++++ b/stand/efi/libefi/efizfs.c
+@@ -108,6 +108,7 @@ efi_zfs_probe(void)
+ 	 * pool GUID for currdev setup.
+ 	 */
+ 	STAILQ_FOREACH(hd, hdi, pd_link) {
++		hd->pd_zfs = true;
+ 		STAILQ_FOREACH(pd, &hd->pd_part, pd_link) {
+ 			snprintf(devname, sizeof(devname), "%s%dp%d:",
+ 			    efipart_hddev.dv_name, hd->pd_unit, pd->pd_unit);
 diff --git a/stand/efi/loader/Makefile b/stand/efi/loader/Makefile
 index 567c6a6..8d9a2bb 100644
 --- a/stand/efi/loader/Makefile
@@ -573,10 +594,10 @@ index 0a04768..4002dbb 100644
  	&efihttp_fsops,
 diff --git a/stand/efi/loader/isoboot.c b/stand/efi/loader/isoboot.c
 new file mode 100644
-index 0000000..3f55a86
+index 0000000..aa93bb8
 --- /dev/null
 +++ b/stand/efi/loader/isoboot.c
-@@ -0,0 +1,632 @@
+@@ -0,0 +1,680 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -635,6 +656,9 @@ index 0000000..3f55a86
 +#include <efi.h>
 +#include <efilib.h>
 +#include <efiprot.h>
++#ifdef EFI_ZFS_BOOT
++#include <libzfs.h>
++#endif
 +
 +#include "loader_efi.h"
 +#include "isoboot_disc.h"
@@ -757,10 +781,16 @@ index 0000000..3f55a86
 +	rc = isodisc_map(&d->disc, fd, size);
 +	close(fd);
 +	if (rc != 0) {
-+		snprintf(command_errbuf, sizeof(command_errbuf),
-+		    rc == EOPNOTSUPP ? "%s can't be started from where it is: "
-+		    "copy it to a FAT, exFAT or UFS partition" :
-+		    "can't find %s on its disk: %s", name, strerror(rc));
++		if (rc == EOPNOTSUPP && d->disc.why != NULL)
++			snprintf(command_errbuf, sizeof(command_errbuf),
++			    "%s can't be started from where it is, as %s",
++			    name, d->disc.why);
++		else
++			snprintf(command_errbuf, sizeof(command_errbuf),
++			    rc == EOPNOTSUPP ? "%s can't be started from "
++			    "where it is: copy it to a FAT, exFAT or UFS "
++			    "partition" : "can't find %s on its disk: %s",
++			    name, strerror(rc));
 +		return (CMD_ERROR);
 +	}
 +	if (!d->disc.cd)
@@ -962,6 +992,45 @@ index 0000000..3f55a86
 +	setenv("nextbsd_disks", list, 1);
 +	return (CMD_OK);
 +}
++
++#ifdef EFI_ZFS_BOOT
++COMMAND_SET(isopools, "isopools", NULL, command_isopools);
++
++static bool
++isopools_gone(struct open_file *f)
++{
++	return (f->f_dev == &efipart_hddev &&
++	    efiblk_get_pdinfo(f->f_devdata) == NULL);
++}
++
++/*
++ * isopools [diskN]: put the ZFS pools there are in nextbsd_pools
++ * (zfs_pool_names()); first look for some on a disk, if that wasn't done
++ * when the loader started.
++ */
++static int
++command_isopools(int argc, char *argv[])
++{
++	char list[512], name[32];
++	pdinfo_t *pd;
++
++	if (argc > 1)
++		STAILQ_FOREACH(pd, efiblk_get_pdinfo_list(&efipart_hddev),
++		    pd_link) {
++			snprintf(name, sizeof(name), "%s%d:",
++			    efipart_hddev.dv_name, pd->pd_unit);
++			if (strncmp(name, argv[1], strlen(name) - 1) != 0 ||
++			    strlen(argv[1]) != strlen(name) - 1 ||
++			    pd->pd_gone || pd->pd_zfs)
++				continue;
++			pd->pd_zfs = true;
++			zfs_probe_late(name);
++		}
++	zfs_pool_names(list, sizeof(list), isopools_gone);
++	setenv("nextbsd_pools", list, 1);
++	return (CMD_OK);
++}
++#endif
 +
 +/*
 + * isopoll on: from now on a key that waits to be read makes every read from a
@@ -1211,7 +1280,7 @@ index 0000000..3f55a86
 +}
 diff --git a/stand/efi/loader/isoboot.h b/stand/efi/loader/isoboot.h
 new file mode 100644
-index 0000000..b6f8b2f
+index 0000000..83f1c93
 --- /dev/null
 +++ b/stand/efi/loader/isoboot.h
 @@ -0,0 +1,67 @@
@@ -1253,7 +1322,7 @@ index 0000000..b6f8b2f
 + * no system headers, so this one uses the compiler's types.
 + */
 +#define	ISOBOOT_MAGIC		0x31304f5349424eULL	/* "NBISO01" */
-+#define	ISOBOOT_MAXEXTENTS	8192
++#define	ISOBOOT_MAXEXTENTS	65536
 +#define	ISOBOOT_PROBE_OFF	(16 * 2048)
 +#define	ISOBOOT_PROBE_LEN	2048
 +#define	ISOBOOT_INIT		"init"		/* the helper */
@@ -1279,7 +1348,7 @@ index 0000000..b6f8b2f
 +};
 +
 +/* The room made for what is added to an initial RAM disk. */
-+#define	ISOBOOT_TAIL		(2 * 1024 * 1024)
++#define	ISOBOOT_TAIL		(3 * 1024 * 1024)
 +
 +#endif /* _ISOBOOT_H_ */
 diff --git a/stand/efi/loader/isoboot_bsd.c b/stand/efi/loader/isoboot_bsd.c
@@ -1761,10 +1830,10 @@ index 0000000..84e16c3
 +}
 diff --git a/stand/efi/loader/isoboot_disc.c b/stand/efi/loader/isoboot_disc.c
 new file mode 100644
-index 0000000..9ffc09f
+index 0000000..962667d
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_disc.c
-@@ -0,0 +1,746 @@
+@@ -0,0 +1,760 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -1810,6 +1879,9 @@ index 0000000..9ffc09f
 +#include <stand.h>
 +#include <bootstrap.h>
 +#include <disk.h>
++#ifdef EFI_ZFS_BOOT
++#include <libzfs.h>
++#endif
 +
 +#include <efi.h>
 +#include <efilib.h>
@@ -2008,7 +2080,6 @@ index 0000000..9ffc09f
 +
 +struct mapping {
 +	struct isoboot_map *map;
-+	uint64_t	base;
 +	uint64_t	total;
 +};
 +
@@ -2018,8 +2089,6 @@ index 0000000..9ffc09f
 +	struct mapping *m = arg;
 +	struct isoboot_extent *e;
 +
-+	if (off != ISOBOOT_HOLE)
-+		off += m->base;
 +	m->total += len;
 +	e = &m->map->ext[m->map->nextents];
 +	if (m->map->nextents > 0 && (e[-1].off == ISOBOOT_HOLE ?
@@ -2037,31 +2106,27 @@ index 0000000..9ffc09f
 +
 +/*
 + * Find where an open file is on its disk.  Returns 0, or why the image can't
-+ * be used from there: a file system without a way to tell (ZFS, or anything
-+ * compressed or encrypted), or a disk that isn't the firmware's.
++ * be used from there: a file system without a way to tell, data that isn't on
++ * the disk as it is in the file (ZFS can compress or encrypt it), or a disk
++ * that isn't the firmware's.
 + */
 +int
 +isodisc_map(struct isodisc *d, int fd, uint64_t size)
 +{
-+	struct open_file *f = fd2open_file(fd);
++	struct open_file *f = fd2open_file(fd), *disk = f;
 +	struct disk_devdesc *dev;
 +	struct isoboot_extent *last;
 +	struct mapping m;
 +	uint8_t *a, *b;
 +	pdinfo_t *pd;
++	uint64_t base, k;
 +	uint32_t bs;
 +	int rc, i;
 +
-+	if (f == NULL || f->f_dev != &efipart_hddev || f->f_ops == NULL)
++	if (f == NULL || f->f_ops == NULL)
 +		return (EOPNOTSUPP);
-+	dev = f->f_devdata;
-+	pd = efiblk_get_pdinfo((struct devdesc *)dev);
-+	if (pd == NULL || pd->pd_blkio == NULL)
-+		return (ENXIO);
-+	bs = pd->pd_blkio->Media->BlockSize;
 +
 +	memset(&m, 0, sizeof(m));
-+	m.base = dev->d_offset * bs;
 +	m.map = calloc(1, sizeof(*m.map) + (ISOBOOT_MAXEXTENTS + 1) *
 +	    sizeof(m.map->ext[0]));
 +	if (m.map == NULL)
@@ -2074,14 +2139,32 @@ index 0000000..9ffc09f
 +	else if (f->f_ops == &ufs_fsops)
 +		rc = ufs_extents(f, map_add, &m);
 +#endif
++#ifdef EFI_ZFS_BOOT
++	else if (f->f_ops == &zfs_fsops)
++		rc = zfs_extents(f, map_add, &m, &disk, &d->why);
++#endif
 +	else
 +		rc = EOPNOTSUPP;
++	pd = NULL;
++	dev = disk->f_devdata;
++	if (rc == 0 && disk->f_dev != &efipart_hddev)
++		rc = EOPNOTSUPP;
++	if (rc == 0 && ((pd = efiblk_get_pdinfo((struct devdesc *)dev)) ==
++	    NULL || pd->pd_blkio == NULL))
++		rc = ENXIO;
 +	if (rc == 0 && (m.total < size || m.map->nextents == 0))
 +		rc = EINVAL;
 +	if (rc != 0) {
 +		free(m.map);
 +		return (rc);
 +	}
++	/* From the start of the disk, not of the partition. */
++	bs = pd->pd_blkio->Media->BlockSize;
++	base = dev->d_offset * bs;
++	for (k = 0; k < m.map->nextents; k++)
++		if (m.map->ext[k].off != ISOBOOT_HOLE)
++			m.map->ext[k].off += base;
++
 +	/* Whole blocks of the disk; what is past the file's end is unused. */
 +	last = &m.map->ext[m.map->nextents - 1];
 +	last->len = roundup(last->len, MAX(bs, 512));
@@ -2513,10 +2596,10 @@ index 0000000..9ffc09f
 +}
 diff --git a/stand/efi/loader/isoboot_disc.h b/stand/efi/loader/isoboot_disc.h
 new file mode 100644
-index 0000000..db1ece9
+index 0000000..6124fd6
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_disc.h
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,126 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -2591,6 +2674,7 @@ index 0000000..db1ece9
 +	struct isoboot_map *map;	/* or NULL: read the open file */
 +	int		fd;
 +	size_t		maplen;
++	const char	*why;		/* there is no map, or NULL */
 +	uint8_t		*bounce;	/* aligned, in bouncemem */
 +	uint8_t		*bouncemem;
 +
@@ -2644,10 +2728,10 @@ index 0000000..db1ece9
 +#endif /* _ISOBOOT_DISC_H_ */
 diff --git a/stand/efi/loader/isoboot_freebsd.c b/stand/efi/loader/isoboot_freebsd.c
 new file mode 100644
-index 0000000..7fd7620
+index 0000000..d7d3400
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_freebsd.c
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,377 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -2704,20 +2788,24 @@ index 0000000..7fd7620
 +#define	SECTOR	2048
 +
 +static const struct isoboot_map *nbiso_map;
++static off_t *nbiso_from;		/* where each piece is in the image */
 +static bool nbiso_found, nbiso_holes;
 +
-+/* The piece that has a byte of the image: they are few, usually one. */
++/* The piece that has a byte of the image: usually the only one. */
 +static u_int
 +nbiso_piece(off_t *off)
 +{
-+	u_int i;
++	u_int first = 0, last = nbiso_map->nextents - 1, mid;
 +
-+	for (i = 0; i < nbiso_map->nextents - 1; i++) {
-+		if (*off < (off_t)nbiso_map->ext[i].len)
-+			break;
-+		*off -= nbiso_map->ext[i].len;
++	while (first < last) {
++		mid = first + (last - first + 1) / 2;
++		if (*off < nbiso_from[mid])
++			last = mid - 1;
++		else
++			first = mid;
 +	}
-+	return (i);
++	*off -= nbiso_from[first];
++	return (first);
 +}
 +
 +/*
@@ -2976,7 +3064,9 @@ index 0000000..7fd7620
 +{
 +	const struct isoboot_map *m;
 +	caddr_t mod;
++	off_t from = 0;
 +	size_t size;
++	u_int i;
 +
 +	mod = preload_search_by_type(ISOBOOT_MAP_TYPE);
 +	if (mod == NULL)
@@ -2988,6 +3078,12 @@ index 0000000..7fd7620
 +		return;
 +	if (size < sizeof(*m) + m->nextents * sizeof(m->ext[0]))
 +		return;
++	nbiso_from = malloc(m->nextents * sizeof(*nbiso_from), M_TEMP,
++	    M_WAITOK);
++	for (i = 0; i < m->nextents; i++) {
++		nbiso_from[i] = from;
++		from += m->ext[i].len;
++	}
 +	nbiso_map = m;		/* preloaded files stay */
 +}
 +
@@ -6480,6 +6576,389 @@ index 868e8d4..bc1967b 100644
 +	}
 +	return (runlen != 0 ? cb(arg, runoff, runlen) : 0);
 +}
+diff --git a/stand/libsa/zfs/libzfs.h b/stand/libsa/zfs/libzfs.h
+index 35af864..79ba3b5 100644
+--- a/stand/libsa/zfs/libzfs.h
++++ b/stand/libsa/zfs/libzfs.h
+@@ -49,6 +49,10 @@ struct zfs_devdesc {
+ char	*zfs_fmtdev(struct devdesc *);
+ int	zfs_probe_dev(const char *devname, uint64_t *pool_guid, bool part_too);
+ int	zfs_list(const char *name);
++int	zfs_extents(struct open_file *, int (*)(void *, uint64_t, uint64_t),
++	    void *, struct open_file **, const char **);
++void	zfs_probe_late(const char *devname);
++void	zfs_pool_names(char *, size_t, bool (*)(struct open_file *));
+ int	zfs_get_bootonce(void *, const char *, char *, size_t);
+ int	zfs_get_bootenv(void *, nvlist_t **);
+ int	zfs_set_bootenv(void *, nvlist_t *);
+diff --git a/stand/libsa/zfs/zfs.c b/stand/libsa/zfs/zfs.c
+index 2784c0a..e49a971 100644
+--- a/stand/libsa/zfs/zfs.c
++++ b/stand/libsa/zfs/zfs.c
+@@ -222,6 +222,36 @@ zfs_stat(struct open_file *f, struct stat *sb)
+ 	    fp->f_objnum));
+ }
+ 
++/*
++ * NextBSD: call back with where an open file's data is, as ufs_extents()
++ * does, and return the open disk or partition it is on.  If it can't be told,
++ * why may have the reason.
++ */
++int
++zfs_extents(struct open_file *f, int (*cb)(void *, uint64_t, uint64_t),
++    void *arg, struct open_file **disk, const char **why)
++{
++	struct zfsmount *zm = ((struct devdesc *)f->f_devdata)->d_opendata;
++	struct file *fp = (struct file *)f->f_fsdata;
++	struct extents x;
++	struct stat sb;
++	int rc;
++
++	if ((rc = zfs_stat(f, &sb)) != 0)
++		return (rc);
++	memset(&x, 0, sizeof(x));
++	x.spa = zm->spa;
++	x.size = sb.st_size;
++	x.cb = cb;
++	x.arg = arg;
++	rc = dnode_extents(&x, &fp->f_dnode);
++	*why = x.why;
++	if (rc == 0 && (x.leaf == NULL || (*disk =
++	    fd2open_file((uintptr_t)x.leaf->v_priv)) == NULL))
++		rc = EINVAL;
++	return (rc);
++}
++
+ static int
+ zfs_readdir(struct open_file *f, struct dirent *d)
+ {
+@@ -1507,6 +1537,96 @@ zfs_probe_dev(const char *devname, uint64_t *pool_guid, bool parts_too)
+ 	return (ret);
+ }
+ 
++/*
++ * NextBSD: look for pools on a disk that was plugged in later.  Only in the
++ * partitions that are for ZFS: to look takes time.
++ */
++void
++zfs_probe_late(const char *devname)
++{
++	struct zfs_probe_args pa;
++	struct ptable *table;
++	uint64_t guid = 0, mediasz;
++	spa_t *spa;
++
++	if ((pa.fd = open(devname, O_RDONLY)) == -1)
++		return;
++	if (ioctl(pa.fd, DIOCGMEDIASIZE, &mediasz) == 0 &&
++	    ioctl(pa.fd, DIOCGSECTORSIZE, &pa.secsz) == 0) {
++		pa.devname = devname;
++		pa.pool_guid = &guid;
++		table = ptable_open(&pa, mediasz / pa.secsz, pa.secsz,
++		    zfs_diskread);
++		if (table != NULL) {
++			(void)ptable_iterate(table, &pa, zfs_probe_partition);
++			ptable_close(table);
++		}
++	}
++	close(pa.fd);
++	/* One that isn't complete yet stays, and isn't listed. */
++	STAILQ_FOREACH(spa, &zfs_pools, spa_link)
++		if (spa->spa_guid == guid || (guid != 0 &&
++		    spa->spa_mos_master.os_type != DMU_OST_META))
++			if (zfs_spa_init(spa) != 0)
++				spa->spa_mos_master.os_type = DMU_OST_NONE;
++}
++
++/* Forget the disks that were unplugged; the same one can come back. */
++static void
++zfs_drop_gone(vdev_t *vdev, bool (*gone)(struct open_file *))
++{
++	struct open_file *f;
++	vdev_t *kid;
++	int fd;
++
++	STAILQ_FOREACH(kid, &vdev->v_children, v_childlink)
++		zfs_drop_gone(kid, gone);
++	if (vdev->v_phys_read == NULL)
++		return;
++	fd = (uintptr_t)vdev->v_priv;
++	if ((f = fd2open_file(fd)) == NULL || !gone(f))
++		return;
++	vdev->v_phys_read = NULL;
++	vdev->v_phys_write = NULL;
++	vdev->v_state = VDEV_STATE_UNKNOWN;
++	(void)close(fd);
++}
++
++/*
++ * The pools that can be read, and after each what its bootfs property names,
++ * if it isn't the same, as in "zroot;zroot/ROOT/default;tank;".
++ */
++void
++zfs_pool_names(char *buf, size_t size, bool (*gone)(struct open_file *))
++{
++	char name[ZFS_MAXNAMELEN];
++	uint64_t root;
++	vdev_t *top;
++	spa_t *spa;
++	size_t n = 0;
++
++	buf[0] = '\0';
++	STAILQ_FOREACH(spa, &zfs_pools, spa_link) {
++		zfs_drop_gone(spa->spa_root_vdev, gone);
++		vdev_set_state(spa->spa_root_vdev);
++		STAILQ_FOREACH(top, &spa->spa_root_vdev->v_children,
++		    v_childlink)
++			if (top->v_read != vdev_indirect_read &&
++			    top->v_state != VDEV_STATE_HEALTHY &&
++			    top->v_state != VDEV_STATE_DEGRADED)
++				break;
++		if (top != NULL || spa->spa_mos_master.os_type != DMU_OST_META ||
++		    n + strlen(spa->spa_name) + 2 > size)
++			continue;
++		n += snprintf(buf + n, size - n, "%s;", spa->spa_name);
++		if (zfs_get_root(spa, &root) == 0 &&
++		    zfs_rlookup(spa, root, name) == 0 && name[0] != '\0' &&
++		    n + strlen(spa->spa_name) + strlen(name) + 3 <= size)
++			n += snprintf(buf + n, size - n, "%s/%s;",
++			    spa->spa_name, name);
++	}
++}
++
+ /*
+  * Print information about ZFS pools
+  */
+@@ -1555,8 +1675,12 @@ zfs_dev_open(struct open_file *f, ...)
+ 	if ((spa = spa_find_by_dev(dev)) == NULL)
+ 		return (ENXIO);
+ 
++	/* NextBSD: the same pool isn't enough, it can be another dataset. */
++	if (dev->root_guid == 0 && zfs_get_root(spa, &dev->root_guid) != 0)
++		return (EIO);
+ 	STAILQ_FOREACH(mount, &zfsmount, next) {
+-		if (spa->spa_guid == mount->spa->spa_guid)
++		if (spa->spa_guid == mount->spa->spa_guid &&
++		    dev->root_guid == mount->rootobj)
+ 			break;
+ 	}
+ 
+@@ -1581,11 +1705,16 @@ zfs_dev_close(struct open_file *f)
+ 	mnt = dev->d_opendata;
+ 
+ 	STAILQ_FOREACH(mount, &zfsmount, next) {
+-		if (mnt->spa->spa_guid == mount->spa->spa_guid)
++		if (mnt == mount)
+ 			break;
+ 	}
+ 
+-	/* XXX */
++	/* NextBSD: a private copy goes, and what is cached by its address. */
++	if (mount == NULL) {
++		dnode_cache_obj = NULL;
++		dev->d_opendata = NULL;
++		free(mnt);
++	}
+ 	return (0);
+ }
+ 
+diff --git a/stand/libsa/zfs/zfsimpl.c b/stand/libsa/zfs/zfsimpl.c
+index b6d1409..948b940 100644
+--- a/stand/libsa/zfs/zfsimpl.c
++++ b/stand/libsa/zfs/zfsimpl.c
+@@ -2496,6 +2496,8 @@ dnode_read(const spa_t *spa, const dnode_phys_t *dnode, off_t offset,
+ 			goto cached;
+ 
+ 		indbp = dnode->dn_blkptr;
++		/* NextBSD: not if a read fails; isopoll can stop one. */
++		dnode_cache_obj = NULL;
+ 		for (i = 0; i < nlevels; i++) {
+ 			/*
+ 			 * Copy the bp from the indirect array so that
+@@ -2533,6 +2535,151 @@ dnode_read(const spa_t *spa, const dnode_phys_t *dnode, off_t offset,
+ 	return (0);
+ }
+ 
++/*
++ * NextBSD: where a file's data is on a disk, for isoboot: another kernel
++ * reads it from there, without ZFS.  Only for data that is on the disk as it
++ * is in the file, all on the same disk: the pool's only one, or any healthy
++ * one of a mirror, all of which have everything at the same place.
++ */
++#define	BP_IS_CRYPT(bp)		BF64_GET((bp)->blk_prop, 61, 1)
++
++struct extents {
++	const spa_t	*spa;
++	const vdev_t	*leaf;		/* the disk */
++	const char	*why;		/* not */
++	uint64_t	size;		/* of the file */
++	uint64_t	bsize;		/* of its blocks */
++	int		ibshift;
++	uint64_t	runoff;		/* found, not told yet */
++	uint64_t	runlen;
++	int		(*cb)(void *, uint64_t, uint64_t);
++	void		*arg;
++};
++
++static const vdev_t *
++extents_leaf(const vdev_t *vdev)
++{
++	const vdev_t *kid, *leaf;
++
++	if (vdev->v_read == vdev_disk_read)
++		return (vdev->v_phys_read != NULL &&
++		    vdev->v_state == VDEV_STATE_HEALTHY ? vdev : NULL);
++	if (vdev->v_read == vdev_mirror_read) {
++		STAILQ_FOREACH(kid, &vdev->v_children, v_childlink)
++			if (kid->v_state == VDEV_STATE_HEALTHY &&
++			    (leaf = extents_leaf(kid)) != NULL)
++				return (leaf);
++	}
++	return (NULL);
++}
++
++static int
++extents_add(struct extents *x, uint64_t off, uint64_t len)
++{
++	int rc;
++
++	if (x->runlen != 0 && (x->runoff == ~0ULL ? off == ~0ULL :
++	    off == x->runoff + x->runlen)) {
++		x->runlen += len;
++		return (0);
++	}
++	if (x->runlen != 0 &&
++	    (rc = x->cb(x->arg, x->runoff, x->runlen)) != 0)
++		return (rc);
++	x->runoff = off;
++	x->runlen = len;
++	return (0);
++}
++
++static int
++extents_block(struct extents *x, const blkptr_t *bp, uint64_t len)
++{
++	const dva_t *dva = &bp->blk_dva[0];
++	const vdev_t *leaf = NULL, *vdev;
++
++	if (BP_IS_CRYPT(bp))
++		x->why = "it is encrypted";
++	else if (BP_IS_EMBEDDED(bp) ||
++	    BP_GET_COMPRESS(bp) != ZIO_COMPRESS_OFF ||
++	    BP_GET_PSIZE(bp) != BP_GET_LSIZE(bp))
++		x->why = "it is stored compressed";
++	else if (DVA_GET_GANG(dva))
++		x->why = "its pool was too full for it";
++	else {
++		STAILQ_FOREACH(vdev, &x->spa->spa_root_vdev->v_children,
++		    v_childlink)
++			if (vdev->v_id == DVA_GET_VDEV(dva))
++				break;
++		if (vdev != NULL)
++			leaf = extents_leaf(vdev);
++		if (leaf == NULL || (x->leaf != NULL && x->leaf != leaf))
++			x->why = "its pool isn't on one disk or a mirror";
++	}
++	if (x->why != NULL)
++		return (EOPNOTSUPP);
++	x->leaf = leaf;
++	return (extents_add(x, DVA_GET_OFFSET(dva) + VDEV_LABEL_START_SIZE,
++	    len));
++}
++
++/* What a block pointer of this level has of the file, from off. */
++static int
++extents_walk(struct extents *x, const blkptr_t *bp, int level, uint64_t off)
++{
++	uint64_t left = x->size - off, span;
++	blkptr_t *kids;
++	int i, rc = 0, shift = level * x->ibshift;
++
++	span = shift >= 64 || x->bsize > (UINT64_MAX >> shift) ? UINT64_MAX :
++	    x->bsize << shift;
++	if (BP_IS_HOLE(bp) && !BP_IS_EMBEDDED(bp))
++		return (extents_add(x, ~0ULL, MIN(span, left)));
++	if (level == 0)
++		return (extents_block(x, bp, MIN(span, left)));
++
++	if (BP_GET_LSIZE(bp) != sizeof(*kids) << x->ibshift)
++		return (EIO);
++	if ((kids = malloc(BP_GET_LSIZE(bp))) == NULL)
++		return (ENOMEM);
++	if ((rc = zio_read(x->spa, bp, kids)) == 0) {
++		span = x->bsize << (shift - x->ibshift);
++		for (i = 0; i < 1 << x->ibshift && rc == 0; i++) {
++			rc = extents_walk(x, &kids[i], level - 1, off);
++			if (span >= x->size - off)
++				break;
++			off += span;
++		}
++	}
++	free(kids);
++	return (rc);
++}
++
++static int
++dnode_extents(struct extents *x, const dnode_phys_t *dnode)
++{
++	uint64_t off, span;
++	int i, rc = 0, shift;
++
++	x->bsize = (uint64_t)dnode->dn_datablkszsec << SPA_MINBLOCKSHIFT;
++	x->ibshift = dnode->dn_indblkshift - SPA_BLKPTRSHIFT;
++	if (x->size == 0 || x->bsize == 0 || x->ibshift <= 0 ||
++	    dnode->dn_nlevels == 0 || dnode->dn_nlevels > 10)
++		return (EINVAL);
++	shift = (dnode->dn_nlevels - 1) * x->ibshift;
++	for (off = 0, i = 0; i < dnode->dn_nblkptr; i++) {
++		rc = extents_walk(x, &dnode->dn_blkptr[i],
++		    dnode->dn_nlevels - 1, off);
++		span = shift >= 64 || x->bsize > (UINT64_MAX >> shift) ?
++		    UINT64_MAX : x->bsize << shift;
++		if (rc != 0 || span >= x->size - off)
++			break;
++		off += span;
++	}
++	if (rc == 0 && x->runlen != 0)
++		rc = x->cb(x->arg, x->runoff, x->runlen);
++	return (rc);
++}
++
+ /*
+  * Lookup a value in a microzap directory.
+  */
+@@ -3446,6 +3593,9 @@ zfs_mount_dataset(const spa_t *spa, uint64_t objnum, objset_phys_t *objset,
+ 	}
+ 
+ 	ds = (dsl_dataset_phys_t *)&dataset.dn_bonus;
++	/* NextBSD: an encrypted one; its names and files can't be read. */
++	if (BP_IS_CRYPT(&ds->ds_bp))
++		return (EOPNOTSUPP);
+ 	if (zio_read(spa, &ds->ds_bp, objset)) {
+ 		printf("ZFS: can't read object set for dataset %ju\n",
+ 		    (uintmax_t)objnum);
+@@ -3520,6 +3670,7 @@ zfs_get_root(const spa_t *spa, uint64_t *objid)
+ static int
+ zfs_mount_impl(const spa_t *spa, uint64_t rootobj, struct zfsmount *mount)
+ {
++	int rc;
+ 
+ 	mount->spa = spa;
+ 
+@@ -3531,8 +3682,11 @@ zfs_mount_impl(const spa_t *spa, uint64_t rootobj, struct zfsmount *mount)
+ 		return (EIO);
+ 	}
+ 
+-	if (zfs_mount_dataset(spa, rootobj, &mount->objset,
+-	    &mount->fsid_guid)) {
++	rc = zfs_mount_dataset(spa, rootobj, &mount->objset,
++	    &mount->fsid_guid);
++	if (rc == EOPNOTSUPP)
++		return (rc);
++	if (rc != 0) {
+ 		printf("ZFS: can't open root filesystem\n");
+ 		return (EIO);
+ 	}
 diff --git a/stand/lua/Makefile b/stand/lua/Makefile
 index f376661..975e2a4 100644
 --- a/stand/lua/Makefile
@@ -7032,10 +7511,10 @@ index ad1d210..4e54943 100644
  function cli.boot(...)
 diff --git a/stand/lua/iso.lua b/stand/lua/iso.lua
 new file mode 100644
-index 0000000..ccc142b
+index 0000000..4fe646b
 --- /dev/null
 +++ b/stand/lua/iso.lua
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,500 @@
 +--
 +-- SPDX-License-Identifier: BSD-2-Clause
 +--
@@ -7046,7 +7525,9 @@ index 0000000..ccc142b
 +-- iso.list(true), for a person who is choosing, also looks for those, and
 +-- in the top directory, on every partition of every disk, which takes
 +-- longer.  With /Local or /System on a partition of its own, what is in it
-+-- is found there.  Starting one is loader.efi's isoboot command
++-- is found there.  In a ZFS pool each of the directories can be a dataset of
++-- its own, if it is named like its path: tank/Local/Library/Boot/Images, or
++-- tank/Local with the rest in it.  Starting one is loader.efi's isoboot command
 +-- (stand/efi/loader/isoboot.c).
 +--
 +
@@ -7114,17 +7595,38 @@ index 0000000..ccc142b
 +	end
 +end
 +
++-- Add what is in a directory of a ZFS pool's datasets.
++local function addPool(list, seen, pool, dir)
++	local set, rest = pool, dir
++
++	add(list, seen, "zfs:" .. set .. ":" .. rest)
++	while true do
++		local first, more = rest:match("^/([^/]+)(.*)$")
++
++		if first == nil then
++			return
++		end
++		set = set .. "/" .. first
++		rest = more
++		add(list, seen, "zfs:" .. set .. ":" ..
++		    (rest == "" and "/" or rest))
++	end
++end
++
++-- The pool the system is on, if it is on one.
++local function ownPool()
++	return (loader.getenv("currdev") or ""):match("^zfs:([^/]+)/") or
++	    (loader.getenv("currdev") or ""):match("^zfs:([^/]+):$")
++end
++
 +-- The images on the disk the system is on.
 +local function own(list, seen)
-+	local here = loader.getenv("currdev") or ""
++	local pool = ownPool()
 +
-+	-- An image has to be where another kernel can read it from the disk,
-+	-- which ZFS doesn't allow for.
-+	local onzfs = here:sub(1, 4) == "zfs:"
 +	for dir in iso.path():gmatch("[^;]+") do
-+		if dir:sub(1, 4) ~= "zfs:" and
-+		    not (onzfs and dir:sub(1, 1) == "/") then
-+			add(list, seen, dir)
++		add(list, seen, dir)
++		if pool ~= nil and dir:match("^/[^/]") then
++			addPool(list, seen, pool, dir)
 +		end
 +	end
 +end
@@ -7140,6 +7642,37 @@ index 0000000..ccc142b
 +local spent = 0				-- seconds spent on that disk
 +local reset = {}			-- disks that were reset
 +local resets = 3			-- how many more may be
++local pools = nil			-- ZFS pools, as in nextbsd_pools
++local searched = {}			-- which of them were
++
++-- See which pools there are, after looking for some on a disk, if given.
++local function newPools(disk)
++	if loader.has_command("isopools") == true then
++		if disk ~= nil then
++			loader.command("isopools", disk)
++		else
++			loader.command("isopools")
++		end
++	end
++	pools = ";" .. (loader.getenv("nextbsd_pools") or "")
++	for p in pairs(searched) do
++		if pools:find(";" .. p .. ";", 1, true) == nil then
++			searched[p] = nil
++		end
++	end
++end
++
++-- The next pool to search, or dataset a pool is started from.
++local function nextPool()
++	local mine, here = ownPool(), loader.getenv("currdev")
++
++	for p in (pools or ""):gmatch("[^;]+") do
++		if not searched[p] and p ~= mine and
++		    "zfs:" .. p .. ":" ~= here then
++			return p
++		end
++	end
++end
 +
 +-- See which disks came and went.  Returns whether any did.  Takes the images
 +-- of those that went from the list, if there is one.
@@ -7160,8 +7693,10 @@ index 0000000..ccc142b
 +
 +		for _, v in ipairs(old) do
 +			-- What has no disk isn't on another one.
-+			if v.disk == nil or
-+			    now:find(" " .. v.disk .. " ", 1, true) ~= nil then
++			if (v.disk == nil or
++			    now:find(" " .. v.disk .. " ", 1, true) ~= nil) and
++			    (v.pool == nil or
++			    pools:find(";" .. v.pool .. ";", 1, true) ~= nil) then
 +				new[#new + 1] = v
 +			end
 +		end
@@ -7172,6 +7707,7 @@ index 0000000..ccc142b
 +		loader.command("isohold")
 +		held, part, spent = nil, 0, 0
 +	end
++	newPools()
 +	queue, found, known = keep(queue), keep(found), now
 +	if list ~= nil then
 +		local new = keep(list)
@@ -7242,9 +7778,44 @@ index 0000000..ccc142b
 +		end
 +		return new
 +	end
++	local function done()
++		return queue[1] ~= nil or nextPool() ~= nil
++	end
++	-- Pools come last, one at a time.
++	local function pool()
++		local p = nextPool()
++		local new, seen = {}, {}
++
++		if p == nil then
++			return false
++		end
++		if polite then
++			loader.command("isopoll", "on", "icon")
++		end
++		add(new, seen, "zfs:" .. p .. ":/")
++		for dir in iso.path():gmatch("[^;]+") do
++			if dir:match("^/[^/]") then
++				if p:find("/", 1, true) ~= nil then
++					add(new, seen, "zfs:" .. p .. ":" .. dir)
++				else
++					addPool(new, seen, p, dir)
++				end
++			end
++		end
++		if polite and loader.command("isopoll") ~= 0 then
++			return true		-- a key: this one again later
++		end
++		searched[p] = true
++		for _, v in ipairs(new) do
++			v.pool = p
++			insert(found, v)
++			insert(list, v)
++		end
++		return done()
++	end
 +	local function step()
 +		if queue[1] == nil then
-+			return false
++			return pool()
 +		end
 +		local n = queue[1].disk
 +		local began = loader.time()
@@ -7298,8 +7869,11 @@ index 0000000..ccc142b
 +			for i = 1, #queue do
 +				queue[i] = queue[i + 1]
 +			end
++			if not giveup then
++				newPools("disk" .. n)
++			end
 +		end
-+		return #queue > 0, n
++		return done(), n
 +	end
 +	return step
 +end
@@ -7362,6 +7936,13 @@ index 0000000..ccc142b
 +end
 +
 +local function path(file)
++	-- A dataset is named like its path: the file has the whole path, as on
++	-- a disk without ZFS.
++	local set, rest = file:match("^zfs:[^/:]+(.*):(/.*)$")
++
++	if set ~= nil then
++		return (set:match("^/ROOT/") and "" or set) .. rest
++	end
 +	return file:match("^[^/:]+:(.+)$") or file
 +end
 +
