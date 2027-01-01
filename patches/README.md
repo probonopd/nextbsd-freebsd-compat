@@ -472,21 +472,32 @@ mounted). The loader reads the file on ZFS and exFAT too, but can't write it.
 
 `scripts/make-iso-disk.sh` makes such a disk on NextBSD or Linux, on a USB
 stick, an SSD or any other disk that isn't in use, with the newest
-gershwin-on-nextbsd dev image or a given one. It erases the whole disk. The
-images are on UFS, or on FAT32 when it is made on Linux, where a file has to
-be smaller than 4 GB.
+gershwin-on-nextbsd dev image or a given one. It erases the whole disk. It
+asks for the file system of the images; `-f` gives it without asking.
+
+| File system | Made on | Limits |
+| --- | --- | --- |
+| `ufs` | NextBSD (the default there) | |
+| `zfs` | NextBSD | The loader can't save which image was chosen |
+| `fat32` | NextBSD, Linux (the default there) | Files smaller than 4 GB |
+| `exfat` | Linux, with `exfatprogs` | The loader can't save which image was chosen |
+
+With ZFS the partition is a pool of its own, `isos-` and four digits or
+letters, that needs none of the preparation in
+[ZFS-ISO-BOOT.md](../ZFS-ISO-BOOT.md).
 
 ```sh
 wget https://raw.githubusercontent.com/probonopd/nextbsd-freebsd-compat/claude/loving-euler-rtoisc/scripts/make-iso-disk.sh  # NextBSD: fetch
 sudo sh make-iso-disk.sh                   # lists the disks
 sudo sh make-iso-disk.sh sdb               # asks, then erases sdb
 sudo sh make-iso-disk.sh sdb ~/some.iso    # with an image that is there already
+sudo sh make-iso-disk.sh -f zfs da0        # with that file system
 ```
 
 `scripts/update-iso-disk.sh` puts a newer loader on such a disk. It erases
 nothing: the images, the choice among them and `loader.conf` stay. A disk
-that `make-iso-disk.sh` didn't make is refused. One with UFS can only be
-updated on NextBSD.
+that `make-iso-disk.sh` didn't make is refused. One with UFS or ZFS can only be
+updated on NextBSD, one with exFAT only on Linux.
 
 ```sh
 sudo sh update-iso-disk.sh sdb

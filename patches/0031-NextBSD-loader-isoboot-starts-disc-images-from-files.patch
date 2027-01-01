@@ -47,7 +47,8 @@ system is shown with that.  It is read while the choice is on the screen.
 
 The loader read a dataset of the pool it was started from as if it were the
 one that is its root, whichever was asked for, and kept a copy of each it
-opened; both are fixed, as images are in datasets of their own.
+opened; both are fixed, as images are in datasets of their own.  It also
+couldn't read a file to its end if that is a hole, as cp leaves one for zeros.
 
 New: the isoboot command, stand/lua/iso.lua, which finds the images for it
 and for the Startup Manager, and exFAT (read-only) in libsa.
@@ -90,17 +91,17 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/libsa/stand.h                |   9 +
  stand/libsa/ufs.c                  |  37 ++
  stand/libsa/zfs/libzfs.h           |   4 +
- stand/libsa/zfs/zfs.c              | 135 +++++-
- stand/libsa/zfs/zfsimpl.c          | 158 +++++-
+ stand/libsa/zfs/zfs.c              | 146 +++++-
+ stand/libsa/zfs/zfsimpl.c          | 161 ++++++-
  stand/lua/Makefile                 |   4 +
  stand/lua/bitmapfont10.lua         | 214 +++++++++
  stand/lua/bitmapfont18.lua         | 214 +++++++++
  stand/lua/cli.lua                  |  49 +-
- stand/lua/iso.lua                  | 501 +++++++++++++++++++
+ stand/lua/iso.lua                  | 506 +++++++++++++++++++
  stand/lua/loader.lua               |  25 +-
  stand/lua/ring.lua                 |  52 ++
  stand/lua/startup.lua              | 548 ++++++++++++++++++---
- 40 files changed, 7852 insertions(+), 100 deletions(-)
+ 40 files changed, 7869 insertions(+), 102 deletions(-)
 
 diff --git a/stand/common/bcache.c b/stand/common/bcache.c
 index f4805cb..7b99d57 100644
@@ -6592,10 +6593,35 @@ index 35af864..79ba3b5 100644
  int	zfs_get_bootenv(void *, nvlist_t **);
  int	zfs_set_bootenv(void *, nvlist_t *);
 diff --git a/stand/libsa/zfs/zfs.c b/stand/libsa/zfs/zfs.c
-index 2784c0a..e49a971 100644
+index 2784c0a..136bf72 100644
 --- a/stand/libsa/zfs/zfs.c
 +++ b/stand/libsa/zfs/zfs.c
-@@ -222,6 +222,36 @@ zfs_stat(struct open_file *f, struct stat *sb)
+@@ -153,7 +153,8 @@ zfs_read(struct open_file *f, void *start, size_t size, size_t *resid	/* out */)
+ 	const spa_t *spa = ((struct zfsmount *)dev->d_opendata)->spa;
+ 	struct file *fp = (struct file *)f->f_fsdata;
+ 	struct stat sb;
+-	size_t n;
++	size_t n, have;
++	uint64_t end;
+ 	int rc;
+ 
+ 	rc = zfs_stat(f, &sb);
+@@ -163,7 +164,13 @@ zfs_read(struct open_file *f, void *start, size_t size, size_t *resid	/* out */)
+ 	if (fp->f_seekp + n > sb.st_size)
+ 		n = sb.st_size - fp->f_seekp;
+ 
+-	rc = dnode_read(spa, &fp->f_dnode, fp->f_seekp, start, n);
++	/* NextBSD: a file can end in a hole that has no blocks at all. */
++	end = (fp->f_dnode.dn_maxblkid + 1) *
++	    ((uint64_t)fp->f_dnode.dn_datablkszsec << SPA_MINBLOCKSHIFT);
++	have = fp->f_seekp >= end ? 0 : MIN(n, end - fp->f_seekp);
++	memset((char *)start + have, 0, n - have);
++	rc = have == 0 ? 0 :
++	    dnode_read(spa, &fp->f_dnode, fp->f_seekp, start, have);
+ 	if (rc)
+ 		return (rc);
+ 
+@@ -222,6 +229,36 @@ zfs_stat(struct open_file *f, struct stat *sb)
  	    fp->f_objnum));
  }
  
@@ -6632,7 +6658,7 @@ index 2784c0a..e49a971 100644
  static int
  zfs_readdir(struct open_file *f, struct dirent *d)
  {
-@@ -1507,6 +1537,96 @@ zfs_probe_dev(const char *devname, uint64_t *pool_guid, bool parts_too)
+@@ -1507,6 +1544,96 @@ zfs_probe_dev(const char *devname, uint64_t *pool_guid, bool parts_too)
  	return (ret);
  }
  
@@ -6729,7 +6755,7 @@ index 2784c0a..e49a971 100644
  /*
   * Print information about ZFS pools
   */
-@@ -1555,8 +1675,12 @@ zfs_dev_open(struct open_file *f, ...)
+@@ -1555,8 +1682,12 @@ zfs_dev_open(struct open_file *f, ...)
  	if ((spa = spa_find_by_dev(dev)) == NULL)
  		return (ENXIO);
  
@@ -6743,7 +6769,7 @@ index 2784c0a..e49a971 100644
  			break;
  	}
  
-@@ -1581,11 +1705,16 @@ zfs_dev_close(struct open_file *f)
+@@ -1581,11 +1712,16 @@ zfs_dev_close(struct open_file *f)
  	mnt = dev->d_opendata;
  
  	STAILQ_FOREACH(mount, &zfsmount, next) {
@@ -6763,7 +6789,7 @@ index 2784c0a..e49a971 100644
  }
  
 diff --git a/stand/libsa/zfs/zfsimpl.c b/stand/libsa/zfs/zfsimpl.c
-index b6d1409..948b940 100644
+index b6d1409..568690a 100644
 --- a/stand/libsa/zfs/zfsimpl.c
 +++ b/stand/libsa/zfs/zfsimpl.c
 @@ -2496,6 +2496,8 @@ dnode_read(const spa_t *spa, const dnode_phys_t *dnode, off_t offset,
@@ -6775,7 +6801,7 @@ index b6d1409..948b940 100644
  		for (i = 0; i < nlevels; i++) {
  			/*
  			 * Copy the bp from the indirect array so that
-@@ -2533,6 +2535,151 @@ dnode_read(const spa_t *spa, const dnode_phys_t *dnode, off_t offset,
+@@ -2533,6 +2535,154 @@ dnode_read(const spa_t *spa, const dnode_phys_t *dnode, off_t offset,
  	return (0);
  }
  
@@ -6919,6 +6945,9 @@ index b6d1409..948b940 100644
 +			break;
 +		off += span;
 +	}
++	/* A file can end in a hole that has no blocks at all. */
++	if (rc == 0 && i == dnode->dn_nblkptr)
++		rc = extents_add(x, ~0ULL, x->size - off);
 +	if (rc == 0 && x->runlen != 0)
 +		rc = x->cb(x->arg, x->runoff, x->runlen);
 +	return (rc);
@@ -6927,7 +6956,7 @@ index b6d1409..948b940 100644
  /*
   * Lookup a value in a microzap directory.
   */
-@@ -3446,6 +3593,9 @@ zfs_mount_dataset(const spa_t *spa, uint64_t objnum, objset_phys_t *objset,
+@@ -3446,6 +3596,9 @@ zfs_mount_dataset(const spa_t *spa, uint64_t objnum, objset_phys_t *objset,
  	}
  
  	ds = (dsl_dataset_phys_t *)&dataset.dn_bonus;
@@ -6937,7 +6966,7 @@ index b6d1409..948b940 100644
  	if (zio_read(spa, &ds->ds_bp, objset)) {
  		printf("ZFS: can't read object set for dataset %ju\n",
  		    (uintmax_t)objnum);
-@@ -3520,6 +3670,7 @@ zfs_get_root(const spa_t *spa, uint64_t *objid)
+@@ -3520,6 +3673,7 @@ zfs_get_root(const spa_t *spa, uint64_t *objid)
  static int
  zfs_mount_impl(const spa_t *spa, uint64_t rootobj, struct zfsmount *mount)
  {
@@ -6945,7 +6974,7 @@ index b6d1409..948b940 100644
  
  	mount->spa = spa;
  
-@@ -3531,8 +3682,11 @@ zfs_mount_impl(const spa_t *spa, uint64_t rootobj, struct zfsmount *mount)
+@@ -3531,8 +3685,11 @@ zfs_mount_impl(const spa_t *spa, uint64_t rootobj, struct zfsmount *mount)
  		return (EIO);
  	}
  
@@ -7511,10 +7540,10 @@ index ad1d210..4e54943 100644
  function cli.boot(...)
 diff --git a/stand/lua/iso.lua b/stand/lua/iso.lua
 new file mode 100644
-index 0000000..ad9a3cf
+index 0000000..8478ccc
 --- /dev/null
 +++ b/stand/lua/iso.lua
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,506 @@
 +--
 +-- SPDX-License-Identifier: BSD-2-Clause
 +--
@@ -7599,7 +7628,10 @@ index 0000000..ad9a3cf
 +local function addPool(list, seen, pool, dir)
 +	local set, rest = pool, dir
 +
-+	add(list, seen, "zfs:" .. set .. ":" .. rest)
++	-- The dataset the loader runs from was searched without its name.
++	if "zfs:" .. set .. ":" ~= loader.getenv("currdev") then
++		add(list, seen, "zfs:" .. set .. ":" .. rest)
++	end
 +	while true do
 +		local first, more = rest:match("^/([^/]+)(.*)$")
 +
@@ -7914,7 +7946,9 @@ index 0000000..ad9a3cf
 +-- Whether this disk has no system of its own, only images to start, such as
 +-- a stick made for them.  Never a disc: that could be one of the images.
 +function iso.only()
-+	if (loader.getenv("currdev") or ""):sub(1, 4) ~= "disk" then
++	local dev = loader.getenv("currdev") or ""
++
++	if dev:sub(1, 4) ~= "disk" and dev:sub(1, 4) ~= "zfs:" then
 +		return false
 +	end
 +	local kernel = "/boot/" .. (loader.getenv("kernel") or "kernel") ..

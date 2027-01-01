@@ -28,9 +28,10 @@ say() { echo "==> $*"; }
 case $(uname -s) in
 NextBSD|FreeBSD)
 	ESP_TYPE=msdosfs
-	# UFS if the disk was made here, FAT32 if on Linux.
 	data_type() {
-		DATA_TYPE=$(fstyp "/dev/$1" 2>/dev/null) || DATA_TYPE=ufs
+		DATA_TYPE=$(fstyp -u "/dev/$1" 2>/dev/null) || DATA_TYPE=ufs
+		[ "$DATA_TYPE" != exfat ] ||
+		    die "$DISK has exFAT, which NextBSD can't write to; run this on Linux"
 	}
 	disks() {
 		sysctl -n kern.disks | tr ' ' '\n' |
@@ -51,8 +52,12 @@ NextBSD|FreeBSD)
 Linux)
 	ESP_TYPE=vfat DATA_TYPE=vfat
 	data_type() {
-		[ "$(lsblk -dnro FSTYPE "/dev/$1")" != ufs ] ||
-		    die "$DISK was made on NextBSD, and Linux can't write to its UFS; run this on NextBSD"
+		case $(lsblk -dnro FSTYPE "/dev/$1") in
+		ufs|zfs_member)
+			die "$DISK has UFS or ZFS, made on NextBSD; run this there"
+			;;
+		exfat) DATA_TYPE=exfat ;;
+		esac
 	}
 	disks() {
 		lsblk -dnro NAME,TYPE,RO |
@@ -104,7 +109,10 @@ finish() {
 	trap - EXIT
 	# Only what this mounted; what the desktop did stays.
 	umount "/tmp/iso-disk.$ID/esp" 2>/dev/null || true
+	detach_pool || true
 	umount "/tmp/iso-disk.$ID/data" 2>/dev/null || true
+	rmdir "/tmp/iso-disk.$ID/data/Volumes/"* \
+	    "/tmp/iso-disk.$ID/data/Volumes" 2>/dev/null || true
 	rm -rf "/tmp/iso-disk.$ID/files" "/tmp/iso-disk.$ID/scripts"
 	rm -f "/tmp/iso-disk.$ID/loader.tgz"
 	# These fail, and nothing is lost, if one is still mounted.
@@ -112,11 +120,21 @@ finish() {
 	    "/tmp/iso-disk.$ID" 2>/dev/null || true
 	exit $rc
 }
+# The pool on $DATA, if this imported it.
+POOL=
+detach_pool() {
+	[ -n "$POOL" ] || return 0
+	zpool export "$POOL" && POOL=
+}
 trap finish EXIT
 trap 'exit 1' INT TERM HUP
 
 # Set MNT to where the partition $1 of type $2 is mounted, if need be on $3.
 attach() {
+	if [ "$2" = zfs ]; then
+		attach_pool "$1" "$3" "$4"
+		return 0
+	fi
 	MNT=$(mounted "$1")
 	[ -z "$MNT" ] || return 0
 	# The desktop may be faster.
@@ -129,11 +147,30 @@ attach() {
 	MNT=$3
 }
 
+# The same for the pool on the partition $1, if need be below $2.
+attach_pool() {
+	name=$(zdb -l "/dev/$1" | sed -n "s/^    name: '\(.*\)'\$/\1/p" | head -1)
+	[ -n "$name" ] || die "can't read the pool on /dev/$1"
+	if ! zpool status -LP "$name" 2>/dev/null | awk '{ print $1 }' |
+	    grep -qxF "/dev/$1"; then
+		ro=off
+		[ "$3" != -r ] || ro=on
+		# It may have been unplugged without being exported.
+		zpool import -f -d "/dev/$1" -R "$2" -o readonly=$ro "$name" ||
+		    die "can't import the pool $name"
+		POOL=$name
+	fi
+	MNT=$(zfs get -Ho value mountpoint "$name")
+	[ "$(zfs get -Ho value mounted "$name")" = yes ] ||
+	    die "$name isn't mounted"
+}
+
 # Look before anything is written.
 attach "$DATA" "$DATA_TYPE" "$TMP/data" -r
 [ -f "$MNT/boot/lua/iso.lua" ] &&
     [ ! -e "$MNT/boot/kernel/kernel" ] &&
     [ ! -e "$MNT/boot/kernel/kernel.gz" ] || die "$OTHER"
+detach_pool
 umount "$TMP/data" 2>/dev/null || true
 attach "$ESP" "$ESP_TYPE" "$TMP/esp" -r
 [ -f "$MNT/EFI/BOOT/BOOTX64.EFI" ] || die "$OTHER"
@@ -195,7 +232,11 @@ rm -f "$TMP/files/boot/loader.conf" "$TMP/files/boot/isoboot.default"
 say "updating the loader's files on $DATA"
 # A UFS that was unplugged without being ejected can only be mounted
 # read-only until it was checked, and the desktop does that.
-MNT=$(mounted "$DATA")
+if [ "$DATA_TYPE" = zfs ]; then
+	attach "$DATA" zfs "$TMP/data" -w
+else
+	MNT=$(mounted "$DATA")
+fi
 if [ -z "$MNT" ] || ! touch "$MNT/boot/lua/iso.lua" 2>/dev/null; then
 	if [ -n "$MNT" ]; then
 		say "$MNT is read-only: unmounting it"
@@ -241,5 +282,6 @@ sync
 cmp "$TMP/files/boot/loader.efi" "$MNT/EFI/BOOT/BOOTX64.NEW"
 mv -f "$MNT/EFI/BOOT/BOOTX64.NEW" "$MNT/EFI/BOOT/BOOTX64.EFI"
 sync
+detach_pool || die "can't export $POOL"
 [ ! -d /System/Library ] || put_scripts ""
 say "done. The images on $DISK and the choice among them are as before."

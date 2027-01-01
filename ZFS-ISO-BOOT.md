@@ -43,6 +43,9 @@ ZFS it usually isn't. Use a FAT partition for those.
 
 ## Prepare the pool
 
+This is for a pool you already have. To set up a whole disk just for ISOs,
+`make-iso-disk.sh -f zfs` on NextBSD makes the pool as it has to be.
+
 If `/Local/Library/Boot/Images` already has ISOs, move them out of the way
 first. Otherwise the new dataset hides them:
 

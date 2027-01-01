@@ -4,18 +4,27 @@
 # Runs on NextBSD and on Linux, as root:
 #
 #   make-iso-disk.sh                     list the disks
-#   make-iso-disk.sh [-y] disk [image]   ERASE the disk and set it up
+#   make-iso-disk.sh [-y] [-f file-system] disk [image]
+#                                        ERASE the disk and set it up
 #
 # image is an .iso or .img file that is there already, or a URL.  Without it
 # the newest gershwin-on-nextbsd dev image is downloaded.  -y doesn't ask
-# before erasing.
+# anything.
 #
 # The disk gets an EFI partition with the boot loader that has isoboot
 # (patches/README.md, 0031), and a partition with the loader's own files and
-# the image in /Local/Library/Boot/Images: UFS on NextBSD; FAT32 on Linux,
-# which can't write UFS.  A file on FAT32 has to be smaller than 4 GB.  More
-# images can be copied into that folder later; the loader then asks which to
-# start and remembers it.  A key pressed in its countdown shows them again.
+# the image in /Local/Library/Boot/Images.  The script asks for the file system
+# of that one, unless it is given with -f:
+#
+#   ufs     made on NextBSD, where it is the default
+#   zfs     made on NextBSD.  A pool of its own; see ZFS-ISO-BOOT.md
+#   fat32   made on both, the default on Linux.  Files smaller than 4 GB
+#   exfat   made on Linux, with exfatprogs
+#
+# More images can be copied into that folder later; the loader then asks which
+# to start and remembers it.  It can't write to ZFS and exFAT, so there it asks
+# each time, unless the choice is written to /boot/isoboot.default.  A key
+# pressed in its countdown shows the images again.
 #
 # LOADER in the environment replaces the loader's archive (file or URL), and
 # SCRIPTS the folder these two scripts come from (the same).
@@ -44,6 +53,7 @@ say() { echo "==> $*"; }
 # mounted DISK       "/dev/name<TAB>mount point" of what is mounted from it
 # in_use DISK        die if the system needs it (other than mounted())
 # geometry DISK      set SECTOR and HAVE, in bytes
+# FILE_SYSTEMS       what can be made here, the default first
 # partition DISK     make the two partitions, and set ESP and DATA
 # format_esp, format_data
 # check_data         whether the second one is sound
@@ -53,7 +63,9 @@ case $(uname -s) in
 NextBSD|FreeBSD)
 	NEEDS="gpart newfs newfs_msdos fetch diskinfo"
 	HINT=
-	ESP_TYPE=msdosfs DATA_TYPE=ufs DATA_NAME=UFS
+	ESP_TYPE=msdosfs
+	FILE_SYSTEMS="ufs zfs fat32"
+	command -v zpool >/dev/null || FILE_SYSTEMS="ufs fat32"
 
 	disks() {
 		sysctl -n kern.disks | tr ' ' '\n' |
@@ -95,14 +107,45 @@ NextBSD|FreeBSD)
 		gpart destroy -F "$1" >/dev/null 2>&1 || true
 		gpart create -s gpt "$1"
 		gpart add -t efi -a 1m -s "${ESP_MB}m" "$1"
-		gpart add -t freebsd-ufs -a 1m "$1"
+		case $FS in
+		fat32)
+			# FAT32 counts its sectors in 32 bits.
+			rest=
+			[ "$HAVE" -lt 2199023255552 ] || rest="-s 2000g"
+			gpart add -t ms-basic-data -a 1m $rest "$1"
+			;;
+		*) gpart add -t "freebsd-$FS" -a 1m "$1" ;;
+		esac
 		ESP=${1}p1 DATA=${1}p2
 	}
 	format_esp() {
 		newfs_msdos -F 32 -c 1 -L EFISYS "/dev/$ESP" >/dev/null
 	}
-	format_data() { newfs -U -L ISOS "/dev/$DATA" >/dev/null; }
-	check_data() { fsck_ffs -n "/dev/$DATA" >/dev/null; }
+	format_data() {
+		case $FS in
+		ufs) newfs -U -L ISOS "/dev/$DATA" >/dev/null ;;
+		fat32) newfs_msdos -F 32 -L ISOS "/dev/$DATA" >/dev/null ;;
+		zfs)
+			# Pools need different names to be used at the same time.
+			n=isos-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')
+			# The loader needs the images uncompressed, in few pieces.
+			zpool create -f -o ashift=12 -O compression=off \
+			    -O recordsize=1M -O atime=off -m "/Volumes/$n" \
+			    -R "$TMP/data" "$n" "/dev/$DATA"
+			POOL=$n
+			;;
+		esac
+	}
+	check_data() {
+		case $FS in
+		ufs) fsck_ffs -n "/dev/$DATA" >/dev/null ;;
+		fat32) fsck_msdosfs -n "/dev/$DATA" >/dev/null ;;
+		zfs)
+			zpool scrub -w "$POOL" &&
+			    zpool status -x "$POOL" | grep -q 'is healthy'
+			;;
+		esac
+	}
 	download() { fetch -o "$2" "$1"; }
 	size_of_url() { fetch -s "$1"; }
 	;;
@@ -110,7 +153,10 @@ NextBSD|FreeBSD)
 Linux)
 	NEEDS="lsblk sfdisk mkfs.vfat fsck.vfat"
 	HINT=" (on Devuan and Debian: apt-get install fdisk dosfstools)"
-	ESP_TYPE=vfat DATA_TYPE=vfat DATA_NAME=FAT32
+	ESP_TYPE=vfat
+	FILE_SYSTEMS="fat32 exfat"
+	command -v mkfs.exfat >/dev/null && command -v fsck.exfat >/dev/null ||
+	    FILE_SYSTEMS=fat32
 
 	disks() {
 		lsblk -dnro NAME,TYPE,RO |
@@ -151,7 +197,8 @@ Linux)
 	partition() {
 		# FAT32 counts its sectors in 32 bits.
 		rest=
-		[ "$HAVE" -lt 2199023255552 ] || rest=2000GiB
+		[ "$FS" != fat32 ] || [ "$HAVE" -lt 2199023255552 ] ||
+		    rest=2000GiB
 		printf '%s\n' "label: gpt" ",${ESP_MB}MiB,U" \
 		    ",$rest,EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" |
 		    sfdisk -q --wipe always --wipe-partitions always "/dev/$1"
@@ -169,8 +216,18 @@ Linux)
 	format_esp() {
 		mkfs.vfat -F 32 -s 1 -n EFISYS "/dev/$ESP" >/dev/null
 	}
-	format_data() { mkfs.vfat -F 32 -n ISOS "/dev/$DATA" >/dev/null; }
-	check_data() { fsck.vfat -n "/dev/$DATA" >/dev/null; }
+	format_data() {
+		case $FS in
+		fat32) mkfs.vfat -F 32 -n ISOS "/dev/$DATA" >/dev/null ;;
+		exfat) mkfs.exfat -L ISOS "/dev/$DATA" >/dev/null ;;
+		esac
+	}
+	check_data() {
+		case $FS in
+		fat32) fsck.vfat -n "/dev/$DATA" >/dev/null ;;
+		exfat) fsck.exfat -n "/dev/$DATA" >/dev/null ;;
+		esac
+	}
 	if command -v curl >/dev/null; then
 		download() { curl -fL -# -o "$2" "$1"; }
 		size_of_url() {
@@ -204,6 +261,8 @@ get() {
 
 # Unmount everything from the disk; the desktop mounts what appears.
 release() {
+	[ -z "$POOL" ] || zpool export "$POOL" || die "can't export $POOL"
+	POOL=
 	mounted "$DISK" | while IFS=$TAB read -r dev at; do
 		n=0
 		until umount "$at" 2>/dev/null; do
@@ -217,6 +276,11 @@ release() {
 # Mount the partition $1 of type $2 on the directory $3 and set MNT.  The
 # desktop may be faster, and then it is where that put it.
 attach() {
+	if [ "$2" = zfs ]; then
+		# Making the pool has mounted it.
+		MNT=$TMP/data/Volumes/$POOL
+		return 0
+	fi
 	n=0
 	while :; do
 		MNT=$(mounted "$DISK" | sed -n "s,^/dev/$1$TAB,,p" | head -1)
@@ -231,8 +295,42 @@ attach() {
 	done
 }
 
+# What a person should know about a file system.
+about() {
+	case $1 in
+	ufs) echo "UFS    the one that is tested most" ;;
+	zfs) echo "ZFS    the loader can't save which image was chosen" ;;
+	fat32) echo "FAT32  every system can write to it; files smaller than 4 GB" ;;
+	exfat) echo "exFAT  the loader can't save which image was chosen" ;;
+	esac
+}
+
+# Set FS to one of FILE_SYSTEMS.
+ask_file_system() {
+	FS=${FILE_SYSTEMS%% *}
+	[ -z "$YES" ] && [ "$FS" != "$FILE_SYSTEMS" ] || return 0
+	echo "File system for the images:"
+	n=0
+	for f in $FILE_SYSTEMS; do
+		n=$((n + 1))
+		echo "  $n  $(about "$f")"
+	done
+	while :; do
+		printf 'Which one? [1] '
+		read -r answer || die "nothing was changed"
+		n=0
+		for f in $FILE_SYSTEMS; do
+			n=$((n + 1))
+			case $(echo "${answer:-1}" | tr '[:upper:]' '[:lower:]') in
+			"$n"|"$f") FS=$f; return 0 ;;
+			esac
+		done
+	done
+}
+
 usage() {
-	echo "usage: ${0##*/} [-y] disk [image]" >&2
+	echo "usage: ${0##*/} [-y] [-f file-system] disk [image]" >&2
+	echo "  file-system: one of $FILE_SYSTEMS; otherwise it asks" >&2
 	echo "  image: an .iso or .img file, or a URL; otherwise the newest" >&2
 	echo "  gershwin-on-nextbsd dev image is downloaded" >&2
 	echo "Disks:" >&2
@@ -245,9 +343,13 @@ usage() {
 for c in $NEEDS; do
 	command -v "$c" >/dev/null || die "$c is missing$HINT"
 done
-YES=
-while getopts y o; do
-	case $o in y) YES=1 ;; *) usage ;; esac
+YES= FS= POOL=
+while getopts yf: o; do
+	case $o in
+	y) YES=1 ;;
+	f) FS=$OPTARG ;;
+	*) usage ;;
+	esac
 done
 shift $((OPTIND - 1))
 [ $# -ge 1 ] && [ $# -le 2 ] || usage
@@ -273,6 +375,20 @@ for p in $(providers "$DISK"); do
 	    grep -qxF "/dev/$p" || die "$p is part of a ZFS pool in use"
 done
 
+if [ -z "$FS" ]; then
+	ask_file_system
+fi
+case " $FILE_SYSTEMS " in
+*" $FS "*) ;;
+*) die "can't make $FS here, only: $FILE_SYSTEMS" ;;
+esac
+case $FS in
+fat32) DATA_TYPE=$ESP_TYPE DATA_NAME=FAT32 ;;
+exfat) DATA_TYPE=exfat DATA_NAME=exFAT ;;
+ufs) DATA_TYPE=ufs DATA_NAME=UFS ;;
+zfs) DATA_TYPE=zfs DATA_NAME=ZFS ;;
+esac
+
 # Everything that is removed again is named from /tmp/iso-disk. on, so that
 # it can't be anything else.
 TMP=$(mktemp -d /tmp/iso-disk.XXXXXX)
@@ -282,7 +398,12 @@ finish() {
 	rc=$?
 	trap - EXIT
 	umount "/tmp/iso-disk.$ID/esp" 2>/dev/null || true
+	if [ -n "$POOL" ]; then
+		zpool export "$POOL" || true
+	fi
 	umount "/tmp/iso-disk.$ID/data" 2>/dev/null || true
+	rmdir "/tmp/iso-disk.$ID/data/Volumes/"* \
+	    "/tmp/iso-disk.$ID/data/Volumes" 2>/dev/null || true
 	rm -rf "/tmp/iso-disk.$ID/files" "/tmp/iso-disk.$ID/scripts"
 	rm -f "/tmp/iso-disk.$ID/loader.tgz" "/tmp/iso-disk.$ID/release"
 	# These fail, and nothing is lost, if one is still mounted.
@@ -362,7 +483,7 @@ case $NAME in
 esac
 case $SIZE in ''|*[!0-9]*) die "can't get the size of $IMAGE" ;; esac
 [ "$DATA_NAME" != FAT32 ] || [ "$SIZE" -lt 4294967296 ] ||
-    die "$NAME is 4 GB or larger, which FAT32 can't hold; use NextBSD for it"
+    die "$NAME is 4 GB or larger, which FAT32 can't hold; use another file system"
 geometry "$DISK"
 [ "$SECTOR" = 512 ] || ESP_MB=$ESP_MB_4K
 # File systems have their own tables, and UFS keeps 8% free.
@@ -399,6 +520,10 @@ sleep 2
 release
 for p in "$ESP" "$DATA"; do
 	dd if=/dev/zero of="/dev/$p" bs=1048576 count=1 2>/dev/null
+	# ZFS also has labels at the end.
+	(geometry "$p"
+	dd if=/dev/zero of="/dev/$p" bs=65536 count=32 \
+	    seek=$((HAVE / 65536 - 32)) 2>/dev/null)
 done
 say "formatting $ESP (EFI)"
 format_esp
@@ -443,10 +568,19 @@ sync
 [ "$(wc -c < "$TO$IMAGES/$NAME" | tr -d ' ')" = "$SIZE" ] ||
     die "the image on the disk is incomplete"
 
-release
+# A pool is checked while it is in use, the others while they aren't.
+[ "$FS" = zfs ] || release
 say "checking $DATA"
 check_data || die "$DATA has errors"
+release
 [ ! -d /System/Library ] || put_scripts ""
 say "done. Start the computer from $DISK (UEFI): the image starts by itself."
-echo "    With more images in $IMAGES it asks which one, and"
-echo "    remembers it.  Press a key during its countdown to choose again."
+case $FS in
+zfs|exfat)
+	echo "    With more images in $IMAGES it asks which one."
+	;;
+*)
+	echo "    With more images in $IMAGES it asks which one, and"
+	echo "    remembers it.  Press a key during its countdown to choose again."
+	;;
+esac
