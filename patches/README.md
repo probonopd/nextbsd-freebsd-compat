@@ -386,7 +386,8 @@ new and BSD-2-Clause; none of it is Ventoy's (GPL).
 - **Where to put images:** `/Local/Library/Boot/Images`,
   `/System/Library/Boot/Images`, `/isos` or `/boot/isos`, on any partition
   of any disk, or a partition's top directory. If `/Local` or `/System` is a
-  partition of its own, that is `/Library/Boot/Images` on it.
+  partition of its own, that is `/Library/Boot/Images` on it. The same goes
+  for the disk the loader is on, if it has no `/Local`.
   `nextbsd_iso_path` in loader.conf replaces the list (`;` between
   directories, which can name a device: `disk1p1:/images`).
 - **File systems:** FAT, exFAT (new in the loader, read-only), UFS and ZFS.
@@ -484,7 +485,23 @@ asks for the file system of the images; `-f` gives it without asking.
 
 With ZFS the partition is a pool of its own, `isos-` and four digits or
 letters, that needs none of the preparation in
-[ZFS-ISO-BOOT.md](../ZFS-ISO-BOOT.md).
+[ZFS-ISO-BOOT.md](../ZFS-ISO-BOOT.md). It isn't mounted by itself: after
+`zpool import`, `zfs mount` with its name does it.
+
+The partition is laid out to be mounted on `/Local`: it has the loader's files
+in `boot/`, and otherwise what belongs into `/Local`, such as the images in
+`Library/Boot/Images`. A gershwin-on-nextbsd image that is started from it does
+that, if the partition is UFS or ZFS and can be written to: what users keep in
+`/Local` is then still there the next time. The first time it puts its own users
+and folders there. In that system the file with the choice is
+`/Local/boot/isoboot.default`. Otherwise its `/Local` is in RAM, as on a disc.
+That is always so with FAT32 and exFAT, which don't store who owns a file; such
+a partition is under `/Volumes` in the running system.
+
+With several such disks attached, it is the one the running image is on: the
+loader passes on where the image is and how that disk starts, with the unique
+ID of its partition table. An exact copy of the disk has the same ID; while one
+is attached, `/Local` is in RAM.
 
 ```sh
 wget https://raw.githubusercontent.com/probonopd/nextbsd-freebsd-compat/claude/loving-euler-rtoisc/scripts/make-iso-disk.sh  # NextBSD: fetch
@@ -504,8 +521,8 @@ sudo sh update-iso-disk.sh sdb
 ```
 
 Both scripts also put the newest version of themselves into
-`/System/Library/Scripts`, on that disk and, if it has a `/System/Library`, on
-the system they run on.
+`Library/Scripts` on that disk and, if the system they run on has a
+`/System/Library`, into `/System/Library/Scripts` there.
 
 How it works: `loader.efi` publishes an EFI block device that reads the
 file's sectors, and starts the image's own `\EFI\BOOT\BOOT<arch>.EFI` from
@@ -537,6 +554,9 @@ writing too:
   (`mount -t ufs -o ro,ufstype=ufs2`); to write from there the partition
   has to be FAT or exFAT.
 - **FreeBSD, NextBSD:** the partition itself, for example `/dev/da0p1`.
+  `sysctl kern.geom.nbiso` says which disk the image is on, and how many bytes
+  from its start the image begins; `twin` is another disk that is an exact
+  copy of it, if there is one.
 - **NetBSD, OpenBSD:** not checked yet.
 
 Nothing stops the running image from being deleted, moved or written over

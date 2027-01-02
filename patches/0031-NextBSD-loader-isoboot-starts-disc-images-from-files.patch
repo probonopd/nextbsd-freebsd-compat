@@ -71,14 +71,14 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/efi/loader/Makefile          |  90 ++++
  stand/efi/loader/conf.c            |   1 +
  stand/efi/loader/isoboot.c         | 680 ++++++++++++++++++++++++++
- stand/efi/loader/isoboot.h         |  67 +++
+ stand/efi/loader/isoboot.h         |  73 +++
  stand/efi/loader/isoboot_bsd.c     | 471 ++++++++++++++++++
  stand/efi/loader/isoboot_disc.c    | 760 +++++++++++++++++++++++++++++
  stand/efi/loader/isoboot_disc.h    | 126 +++++
- stand/efi/loader/isoboot_freebsd.c | 377 +++++++++++++++
+ stand/efi/loader/isoboot_freebsd.c | 418 ++++++++++++++++
  stand/efi/loader/isoboot_icon.c    | 513 ++++++++++++++++++++
  stand/efi/loader/isoboot_initrd.c  | 733 ++++++++++++++++++++++++++++
- stand/efi/loader/isoboot_linux.c   | 963 +++++++++++++++++++++++++++++++++++++
+ stand/efi/loader/isoboot_linux.c   | 970 +++++++++++++++++++++++++++++++++++++
  stand/efi/loader/isoboot_openbsd.c | 227 +++++++++
  stand/efi/loader/isoboot_openbsd.h |  59 +++
  stand/efi/loader/isoboot_xz.h      |  68 +++
@@ -92,16 +92,16 @@ Claude-Session: https://claude.ai/code/session_017ezEw5pUtZNPex2ypg1sD3
  stand/libsa/ufs.c                  |  37 ++
  stand/libsa/zfs/libzfs.h           |   4 +
  stand/libsa/zfs/zfs.c              | 146 +++++-
- stand/libsa/zfs/zfsimpl.c          | 161 ++++++-
+ stand/libsa/zfs/zfsimpl.c          | 161 +++++-
  stand/lua/Makefile                 |   4 +
- stand/lua/bitmapfont10.lua         | 214 +++++++++
- stand/lua/bitmapfont18.lua         | 214 +++++++++
+ stand/lua/bitmapfont10.lua         | 214 ++++++++
+ stand/lua/bitmapfont18.lua         | 214 ++++++++
  stand/lua/cli.lua                  |  49 +-
- stand/lua/iso.lua                  | 506 +++++++++++++++++++
+ stand/lua/iso.lua                  | 515 ++++++++++++++++++++
  stand/lua/loader.lua               |  25 +-
  stand/lua/ring.lua                 |  52 ++
  stand/lua/startup.lua              | 548 ++++++++++++++++++---
- 40 files changed, 7869 insertions(+), 102 deletions(-)
+ 40 files changed, 7932 insertions(+), 102 deletions(-)
 
 diff --git a/stand/common/bcache.c b/stand/common/bcache.c
 index f4805cb..7b99d57 100644
@@ -1281,10 +1281,10 @@ index 0000000..aa93bb8
 +}
 diff --git a/stand/efi/loader/isoboot.h b/stand/efi/loader/isoboot.h
 new file mode 100644
-index 0000000..83f1c93
+index 0000000..28cf366
 --- /dev/null
 +++ b/stand/efi/loader/isoboot.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,73 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -1322,10 +1322,11 @@ index 0000000..83f1c93
 + * and as a preloaded file for isoboot_freebsd.c.  The former is built with
 + * no system headers, so this one uses the compiler's types.
 + */
-+#define	ISOBOOT_MAGIC		0x31304f5349424eULL	/* "NBISO01" */
++#define	ISOBOOT_MAGIC		0x32304f5349424eULL	/* "NBISO02" */
 +#define	ISOBOOT_MAXEXTENTS	65536
 +#define	ISOBOOT_PROBE_OFF	(16 * 2048)
 +#define	ISOBOOT_PROBE_LEN	2048
++#define	ISOBOOT_HEAD_LEN	8192
 +#define	ISOBOOT_INIT		"init"		/* the helper */
 +#define	ISOBOOT_ORIG		"init.nbiso"	/* the image's own init */
 +#define	ISOBOOT_MAP		".nbiso"
@@ -1343,8 +1344,13 @@ index 0000000..83f1c93
 +	unsigned long long	magic;
 +	unsigned long long	size;	/* of the image, whole sectors */
 +	unsigned long long	nextents;
-+	/* The image from ISOBOOT_PROBE_OFF, to know the disk by. */
++	/*
++	 * To know the disk by: the image from ISOBOOT_PROBE_OFF, and the start
++	 * of the disk, which has the partition table.  That has an identifier
++	 * of its own, so it is not another disk with the same image.
++	 */
 +	unsigned char		probe[ISOBOOT_PROBE_LEN];
++	unsigned char		head[ISOBOOT_HEAD_LEN];
 +	struct isoboot_extent	ext[];
 +};
 +
@@ -1831,7 +1837,7 @@ index 0000000..84e16c3
 +}
 diff --git a/stand/efi/loader/isoboot_disc.c b/stand/efi/loader/isoboot_disc.c
 new file mode 100644
-index 0000000..962667d
+index 0000000..1d19f7b
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_disc.c
 @@ -0,0 +1,760 @@
@@ -2205,7 +2211,7 @@ index 0000000..962667d
 +			goto out;
 +	}
 +	memcpy(m.map->probe, a, ISOBOOT_PROBE_LEN);
-+	rc = 0;
++	rc = raw_read(d, 0, m.map->head, ISOBOOT_HEAD_LEN);
 +out:
 +	free(a);
 +	free(b);
@@ -2729,10 +2735,10 @@ index 0000000..6124fd6
 +#endif /* _ISOBOOT_DISC_H_ */
 diff --git a/stand/efi/loader/isoboot_freebsd.c b/stand/efi/loader/isoboot_freebsd.c
 new file mode 100644
-index 0000000..d7d3400
+index 0000000..bef9c3e
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_freebsd.c
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,418 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -2767,9 +2773,15 @@ index 0000000..d7d3400
 + * (isoboot_bsd.c), with the map of where the image is on the disk.
 + *
 + * It looks at every disk as it appears for the image's volume descriptor
-+ * where the map has it, and gives the image as a read-only provider, nbiso.
++ * where the map has it, and for the start of the disk the loader read, and
++ * gives the image as a read-only provider, nbiso.
 + * The disk's labels (iso9660/...) and partitions are found on that as they
 + * would be on the disc.  The image may be in any number of pieces.
++ *
++ * kern.geom.nbiso.disk and .offset say which disk that is, and where on it the
++ * image begins: the started system can find the partition its image is on.
++ * kern.geom.nbiso.twin is another disk that is the same in all this, as an
++ * exact copy is: then it isn't certain that .disk is the one.
 + */
 +
 +#include <sys/param.h>
@@ -2782,6 +2794,7 @@ index 0000000..d7d3400
 +#include <sys/module.h>
 +#include <sys/mutex.h>
 +#include <sys/sbuf.h>
++#include <sys/sysctl.h>
 +#include <geom/geom.h>
 +
 +#include "isoboot.h"
@@ -2791,6 +2804,18 @@ index 0000000..d7d3400
 +static const struct isoboot_map *nbiso_map;
 +static off_t *nbiso_from;		/* where each piece is in the image */
 +static bool nbiso_found, nbiso_holes;
++static char nbiso_disk[64], nbiso_twin[64];
++static uint64_t nbiso_offset;
++
++SYSCTL_DECL(_kern_geom);
++static SYSCTL_NODE(_kern_geom, OID_AUTO, nbiso, CTLFLAG_RD | CTLFLAG_MPSAFE,
++    NULL, "disc image the system was started from");
++SYSCTL_STRING(_kern_geom_nbiso, OID_AUTO, disk, CTLFLAG_RD, nbiso_disk, 0,
++    "disk the image is on");
++SYSCTL_STRING(_kern_geom_nbiso, OID_AUTO, twin, CTLFLAG_RD, nbiso_twin, 0,
++    "another disk that can't be told from it");
++SYSCTL_U64(_kern_geom_nbiso, OID_AUTO, offset, CTLFLAG_RD, &nbiso_offset, 0,
++    "where its first piece is on the disk, in bytes");
 +
 +/* The piece that has a byte of the image: usually the only one. */
 +static u_int
@@ -2953,10 +2978,11 @@ index 0000000..d7d3400
 +nbiso_orphan(struct g_consumer *cp)
 +{
 +	nbiso_found = false;
++	nbiso_disk[0] = '\0';
 +	g_wither_geom(cp->geom, ENXIO);
 +}
 +
-+/* Whether this provider has the image where the map says. */
++/* Whether this is the disk, with the image where the map says. */
 +static bool
 +nbiso_match(struct g_consumer *cp)
 +{
@@ -2997,6 +3023,14 @@ index 0000000..d7d3400
 +		same = memcmp(buf + skip, nbiso_map->probe + done, len) == 0;
 +		g_free(buf);
 +	}
++	if (same) {
++		buf = g_read_data(cp, 0, roundup(ISOBOOT_HEAD_LEN,
++		    pp->sectorsize), NULL);
++		if (buf == NULL)
++			return (false);
++		same = memcmp(buf, nbiso_map->head, ISOBOOT_HEAD_LEN) == 0;
++		g_free(buf);
++	}
 +	return (same);
 +}
 +
@@ -3007,13 +3041,16 @@ index 0000000..d7d3400
 +	struct g_geom *gp;
 +	struct g_provider *newpp;
 +	bool match = false;
++	u_int i;
 +
 +	g_topology_assert();
-+	if (nbiso_map == NULL || nbiso_found || pp->geom->class == mp ||
++	if (nbiso_map == NULL || pp->geom->class == mp ||
 +	    pp->sectorsize == 0 || pp->mediasize == 0)
 +		return (NULL);
 +	/* Not what is in the image itself, nor a memory disk. */
 +	if (pp->geom->rank > 1)
++		return (NULL);
++	if (nbiso_found && strcmp(pp->name, nbiso_disk) == 0)
 +		return (NULL);
 +
 +	gp = g_new_geomf(mp, "nbiso");
@@ -3030,6 +3067,10 @@ index 0000000..d7d3400
 +		if (!match || nbiso_found)
 +			g_detach(cp);
 +	}
++	if (match && nbiso_found) {
++		printf("nbiso: %s is a copy of %s\n", pp->name, nbiso_disk);
++		strlcpy(nbiso_twin, pp->name, sizeof(nbiso_twin));
++	}
 +	if (!match || nbiso_found) {
 +		g_destroy_consumer(cp);
 +		g_destroy_geom(gp);
@@ -3037,6 +3078,12 @@ index 0000000..d7d3400
 +	}
 +
 +	nbiso_found = true;
++	for (i = 0; i < nbiso_map->nextents; i++)
++		if (nbiso_map->ext[i].off != ISOBOOT_HOLE) {
++			nbiso_offset = nbiso_map->ext[i].off;
++			break;
++		}
++	strlcpy(nbiso_disk, pp->name, sizeof(nbiso_disk));
 +	newpp = g_new_providerf(gp, "nbiso");
 +	newpp->mediasize = rounddown(nbiso_map->size, SECTOR);
 +	newpp->sectorsize = SECTOR;	/* cd9660 takes no larger ones */
@@ -4370,10 +4417,10 @@ index 0000000..f76e9c1
 +}
 diff --git a/stand/efi/loader/isoboot_linux.c b/stand/efi/loader/isoboot_linux.c
 new file mode 100644
-index 0000000..6aea22a
+index 0000000..53c8ee6
 --- /dev/null
 +++ b/stand/efi/loader/isoboot_linux.c
-@@ -0,0 +1,963 @@
+@@ -0,0 +1,970 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -4627,6 +4674,7 @@ index 0000000..6aea22a
 +				    (sizeof(struct dm_target_spec) + DM_LINE)];
 +} dm;
 +static u8 probe[ISOBOOT_PROBE_LEN] __attribute__((__aligned__(4096)));
++static u8 head[ISOBOOT_HEAD_LEN] __attribute__((__aligned__(4096)));
 +static struct part parts[MAXPARTS];
 +static struct part home;		/* the one the file is in */
 +
@@ -4758,8 +4806,8 @@ index 0000000..6aea22a
 +}
 +
 +/*
-+ * Whether this disk has the image: its first volume descriptor, where the
-+ * map has it.
++ * Whether this is the disk with the image: its first volume descriptor is
++ * where the map has it, and the disk starts as the one the loader read.
 + */
 +static int
 +has_image(int fd)
@@ -4788,6 +4836,12 @@ index 0000000..6aea22a
 +		return (0);
 +	for (i = 0; i < sizeof(probe); i++)
 +		if (probe[i] != map.m.probe[i])
++			return (0);
++	if (sys(SYS_pread64, fd, (long)head, sizeof(head), 0, 0) !=
++	    (long)sizeof(head))
++		return (0);
++	for (i = 0; i < sizeof(head); i++)
++		if (head[i] != map.m.head[i])
 +			return (0);
 +	return (1);
 +}
@@ -7540,10 +7594,10 @@ index ad1d210..4e54943 100644
  function cli.boot(...)
 diff --git a/stand/lua/iso.lua b/stand/lua/iso.lua
 new file mode 100644
-index 0000000..8478ccc
+index 0000000..3396f7f
 --- /dev/null
 +++ b/stand/lua/iso.lua
-@@ -0,0 +1,506 @@
+@@ -0,0 +1,515 @@
 +--
 +-- SPDX-License-Identifier: BSD-2-Clause
 +--
@@ -7657,6 +7711,11 @@ index 0000000..8478ccc
 +
 +	for dir in iso.path():gmatch("[^;]+") do
 +		add(list, seen, dir)
++		-- A disk that is itself a /Local has its contents at the top.
++		local rest = dir:match("^/Local(/.+)$")
++		if rest ~= nil and lfs.attributes("/Local", "mode") == nil then
++			add(list, seen, rest)
++		end
 +		if pool ~= nil and dir:match("^/[^/]") then
 +			addPool(list, seen, pool, dir)
 +		end
@@ -7975,9 +8034,12 @@ index 0000000..8478ccc
 +	local set, rest = file:match("^zfs:[^/:]+(.*):(/.*)$")
 +
 +	if set ~= nil then
-+		return (set:match("^/ROOT/") and "" or set) .. rest
++		file = (set:match("^/ROOT/") and "" or set) .. rest
++	else
++		file = file:match("^[^/:]+:(.+)$") or file
 +	end
-+	return file:match("^[^/:]+:(.+)$") or file
++	-- At the top of a partition that is mounted on /Local.
++	return file:match("^/Library/") and "/Local" .. file or file
 +end
 +
 +function iso.remember(file)
@@ -8010,6 +8072,7 @@ index 0000000..8478ccc
 +function iso.last(list)
 +	local name = lastName()
 +
++	name = name and path(name)
 +	for i, v in ipairs(list) do
 +		if name and v.iso ~= nil and path(v.iso) == name then
 +			return i
