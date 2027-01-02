@@ -106,6 +106,7 @@ NextBSD|FreeBSD)
 		HAVE=$(diskinfo "/dev/$1" | awk '{ print $3 }')
 	}
 	partition() {
+		wipe
 		gpart destroy -F "$1" >/dev/null 2>&1 || true
 		gpart create -s gpt "$1"
 		gpart add -t efi -a 1m -s "${ESP_MB}m" "$1"
@@ -203,6 +204,7 @@ Linux)
 		rest=
 		[ "$FS" != fat32 ] || [ "$HAVE" -lt 2199023255552 ] ||
 		    rest=2000GiB
+		wipe
 		printf '%s\n' "label: gpt" ",${ESP_MB}MiB,U" \
 		    ",$rest,EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" |
 		    sfdisk -q --wipe always --wipe-partitions always "/dev/$1"
@@ -274,6 +276,19 @@ release() {
 			[ "$n" -lt 10 ] || die "can't unmount $at: it is in use"
 			sleep 1
 		done
+	done
+}
+
+# An image that was once written to the disk itself has left its start here,
+# before the first partition.  The loader would take the disk for that disc,
+# and start what is left of it instead of the image in the file.
+wipe() {
+	n=0
+	until dd if=/dev/zero of="/dev/$DISK" bs=1048576 count=1 2>/dev/null; do
+		n=$((n + 1))
+		[ "$n" -lt 10 ] || die "can't write to /dev/$DISK"
+		sleep 1
+		release
 	done
 }
 
